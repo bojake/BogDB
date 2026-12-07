@@ -148,6 +148,14 @@ public sealed class ExecutionState
     public Dictionary<string, object?>? AggregateValues { get; set; }
     public Dictionary<ulong, HashSet<object>>? SemiMasks { get; set; }
 
+    internal ExecutionState Import(IReadOnlySet<string> names) => new()
+    {
+        ParameterBindings = ParameterBindings,
+        CurrentScalarBindings = CurrentScalarBindings?.Where(pair => names.Contains(pair.Key)).ToDictionary(),
+        CurrentVariableIds = CurrentVariableIds?.Where(pair => names.Contains(pair.Key)).ToDictionary(),
+        CurrentVariableProperties = CurrentVariableProperties?.Where(pair => names.Contains(pair.Key)).ToDictionary()
+    };
+
     public static ExecutionState Merge(ExecutionState left, ExecutionState right)
     {
         var mergedIds = left.CurrentVariableIds == null

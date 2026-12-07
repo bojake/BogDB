@@ -470,6 +470,74 @@ public sealed class CypherBindingRegressionTests : IDisposable
         Assert.Equal("P", Run("CALL show_tables() YIELD name AS x WHERE x='P' RETURN x").GetNext().GetValue(0));
     }
 
+    [Theory]
+    [InlineData("WITH 1 AS dummy")]
+    [InlineData("WITH * WITH v AS kept")]
+    public void LocalGraphVariableInSecondUnionArmUpdatesEveryMatch(string localScope)
+    {
+        Run("CREATE NODE TABLE P(id INT64, tag INT64, PRIMARY KEY(id))");
+        Run("UNWIND [1,2,3] AS k CREATE (:P {id:k})");
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 8L }));
+        var result = Run("MATCH (p:P {id:1}) CALL one() YIELD * CALL { WITH * RETURN p.id AS w " +
+            "UNION ALL " + localScope + " MATCH (p:P) SET p.tag=7 RETURN p.id AS w } RETURN w ORDER BY w");
+        Assert.Equal(new long[] { 1, 1, 2, 3 }, result.Select(row => row.GetInt64(0)));
+        Assert.Equal(3L, Run("MATCH (p:P {tag:7}) RETURN count(*)").GetNext().GetInt64(0));
+    }
+
+    [Theory]
+    [InlineData("RETURN 0 AS k")]
+    [InlineData("RETURN 0 AS k LIMIT 0")]
+    public void UnionChainRejectsWideFinalArmAfterInferredMiddleArm(string first)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 8L }));
+        string prefix = first + " UNION ALL CALL one() YIELD * RETURN * UNION ALL ";
+        Assert.Contains("same number of columns", _conn.Query(prefix + "RETURN 2 AS x, 3 AS y").ErrorMessage);
+        Assert.Equal(new[] { "k" }, Run(prefix + "RETURN 2 AS x").ColumnNames);
+    }
+
+    [Fact]
+    public void WritingCallReservesExportedWildcardNamesAndRollsBackOnCollision()
+    {
+        Run("CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))");
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        _db.FunctionRegistry.Register(new FunctionRows("other", _ => new() { ["y"] = 3L }));
+        const string call = "CALL { CREATE (:P {id:1}) WITH 0 AS t CALL one() YIELD * RETURN * } ";
+        Assert.Contains("Variable v already exists in scope", _conn.Query(call + "CALL other() YIELD y AS v RETURN v").ErrorMessage);
+        Assert.Equal(0L, Run("MATCH (p:P) RETURN count(*)").GetNext().GetInt64(0));
+        Assert.Equal(1L, Run(call + "RETURN v").GetNext().GetInt64(0));
+    }
+
+    [Theory]
+    [InlineData("UNWIND [1,2] AS k")]
+    [InlineData("UNWIND [1,2] AS x CALL inferred(x) YIELD *")]
+    public void ImportingWithReadsOuterReferencesInsideArithmetic(string outer)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("inferred", args => new() { ["k"] = args[0] }));
+        var rows = Run(outer + " CALL { WITH k+3 AS y RETURN y AS w } RETURN w");
+        Assert.Equal(new long[] { 4, 5 }, rows.Select(row => row.GetInt64(0)));
+    }
+
+    [Theory]
+    [InlineData("RETURN DISTINCT *")]
+    [InlineData("WITH DISTINCT * RETURN *")]
+    public void WildcardDistinctTreatsMissingAndExplicitNullAsEqual(string projection)
+    {
+        _db.FunctionRegistry.Register(new SparseNullRows());
+        var wildcard = Run("CALL sparse_rows() YIELD * " + projection);
+        Assert.Equal(new[] { "a", "b" }, wildcard.ColumnNames);
+        Assert.Null(Assert.Single(wildcard).GetValue(1));
+    }
+
+    private sealed class SparseNullRows : ITableFunction
+    {
+        public string Name => "sparse_rows";
+        public IEnumerable<Dictionary<string, object?>> Invoke(IReadOnlyList<object?> args)
+        {
+            yield return new() { ["a"] = 1L };
+            yield return new() { ["a"] = 1L, ["b"] = null };
+        }
+    }
+
     [Fact]
     public void OriginalPublicConstructorsRemainCallableByCompiledClients()
     {

@@ -29,6 +29,24 @@ namespace BogDb.Core.Storage
         private readonly object _gate = new();
         private readonly byte[] _ownership = Guid.NewGuid().ToByteArray();
         private DirectoryStream? _directory;
+        private UnixFileStatus _directoryIdentity;
+        private UnixFileStatus _lockIdentity;
+        internal string StoragePath { get; private set; }
+
+        // FileStatus in the .NET Unix portability layer (pal_io.h). Device and
+        // inode identify an open object across renames on both Darwin and Linux.
+        [StructLayout(LayoutKind.Explicit, Size = 120)]
+        private struct UnixFileStatus
+        {
+            [FieldOffset(88)] public long Device;
+            [FieldOffset(104)] public long Inode;
+            public readonly bool SameFile(UnixFileStatus other) => Device == other.Device && Inode == other.Inode;
+        }
+
+        [DllImport("System.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
+        private static extern int FStat(nint fd, out UnixFileStatus status);
+        [DllImport("System.Native", EntryPoint = "SystemNative_Stat", SetLastError = true)]
+        private static extern int Stat(string path, out UnixFileStatus status);
 
         // POSIX renameat resolves both names relative to this open directory,
         // even if another process renames or replaces its original pathname.
@@ -45,8 +63,6 @@ namespace BogDb.Core.Storage
         [DllImport("libc")]
         private static extern int dirfd(DirectoryStream directory);
         [DllImport("libc", SetLastError = true)]
-        private static extern SafeFileHandle openat(int directory, string name, int flags);
-        [DllImport("libc", SetLastError = true)]
         private static extern int renameat(int fromDirectory, string from, int toDirectory, string to);
 
         /// <summary>Whether this instance currently holds the write lock.</summary>
@@ -55,6 +71,7 @@ namespace BogDb.Core.Storage
         private DatabaseLockManager(string databasePath)
         {
             _databasePath = databasePath;
+            StoragePath = databasePath;
             _lockFilePath = Path.Combine(databasePath, LockFileName);
             _lockInfoFilePath = Path.Combine(databasePath, LockInfoFileName);
         }
@@ -108,10 +125,18 @@ namespace BogDb.Core.Storage
                     _directory = opendir(_databasePath);
                     if (_directory.IsInvalid)
                         throw new IOException("Cannot pin the database directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
-                    // Verify that the directory opened above contains the file we
-                    // actually locked, including when the path changes during Open.
-                    if (!HasOwnershipToken(LockFileName))
-                        throw new IOException("The database directory changed during open.");
+                    int fd = dirfd(_directory);
+                    if (FStat(fd, out _directoryIdentity) != 0)
+                        throw new IOException("Cannot identify the locked database directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
+                    // Darwin exposes persistent file-ID paths; Linux exposes the open
+                    // descriptor in procfs. Both continue to address the original directory.
+                    StoragePath = OperatingSystem.IsMacOS()
+                        ? FormattableString.Invariant($"/.vol/{_directoryIdentity.Device}/{_directoryIdentity.Inode}")
+                        : OperatingSystem.IsLinux() ? $"/proc/self/fd/{fd}" : $"/dev/fd/{fd}";
+                    if (Stat(StoragePath, out var pinned) != 0 || !_directoryIdentity.SameFile(pinned) ||
+                        FStat(_lockStream.SafeFileHandle.DangerousGetHandle(), out _lockIdentity) != 0 ||
+                        Stat(Path.Combine(StoragePath, LockFileName), out var found) != 0 || !_lockIdentity.SameFile(found))
+                        throw new IOException("Cannot address the directory containing the database lock.");
                 }
                 EnsureDirectoryOwnership();
                 WriteLockInfo();
@@ -128,7 +153,7 @@ namespace BogDb.Core.Storage
         {
             try
             {
-                File.WriteAllText(_lockInfoFilePath,
+                File.WriteAllText(Path.Combine(StoragePath, LockInfoFileName),
                     Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "\n" +
                     DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture) + "\n");
             }
@@ -148,22 +173,18 @@ namespace BogDb.Core.Storage
 
         private bool OwnsDirectoryPath()
         {
-            try { return HasOwnershipToken(_lockFilePath); }
+            try
+            {
+                if (_directory != null)
+                    return Stat(_databasePath, out var current) == 0 && _directoryIdentity.SameFile(current) &&
+                        Stat(_lockFilePath, out var file) == 0 && _lockIdentity.SameFile(file);
+
+                using var handle = File.OpenHandle(_lockFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                Span<byte> token = stackalloc byte[16];
+                return RandomAccess.Read(handle, token, 0) == token.Length && token.SequenceEqual(_ownership);
+            }
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
-        }
-
-        private bool HasOwnershipToken(string path)
-        {
-            // A native read-only open does not take another flock on Unix. With a
-            // relative name openat checks the pinned directory, with an absolute
-            // name it checks where subsequent pathname-based I/O would go.
-            using var file = _directory == null
-                ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
-                : openat(dirfd(_directory), path, 0);
-            if (file.IsInvalid) return false;
-            Span<byte> token = stackalloc byte[16];
-            return RandomAccess.Read(file, token, 0) == token.Length && token.SequenceEqual(_ownership);
         }
 
         internal void PublishSequenceCheckpoint(string temp, string destination)
@@ -223,7 +244,7 @@ namespace BogDb.Core.Storage
                 _disposed = true;
 
                 bool ownsPath = OwnsDirectoryPath();
-                if (ownsPath) TryDeleteFile(_lockInfoFilePath);
+                if (ownsPath) TryDeleteFile(Path.Combine(StoragePath, LockInfoFileName));
                 _lockStream?.Dispose();
                 _lockStream = null;
                 _directory?.Dispose();

@@ -19,7 +19,7 @@ namespace BogDb.Core.Processor.Operator;
 /// </summary>
 public sealed class PhysicalCallSubquery : PhysicalOperator
 {
-    internal Planner.Operator.LogicalOperator? CorrelatedPlan { get; init; }
+    internal Planner.Operator.LogicalOperator? PerRowPlan { get; init; }
     internal DynamicYieldExpression[] ExportedWildcards { get; init; } = [];
     private readonly Queue<ExecutionState> _buffered = new();
     private bool _discoveryRegistered;
@@ -196,11 +196,11 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
     private List<ExecutionState> ExecuteInnerForOuterRow(
         ExecutionContext context, ExecutionState outerState)
     {
-        if (CorrelatedPlan != null)
+        if (PerRowPlan != null)
         {
             // Bindings enter through the importing WITH in each branch. Build-side
             // scans and earlier UNION branches must never replace that input row.
-            var inner = new PlanMapper(_database).MapCallInner(CorrelatedPlan, outerState);
+            var inner = new PlanMapper(_database).MapCallInner(PerRowPlan, outerState);
             var child = context.CreateSubqueryContext(outerState);
             var rows = new List<ExecutionState>();
             try
@@ -392,5 +392,22 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
 
         context.RestoreState(savedState);
         return results;
+    }
+}
+
+// Start even a branch whose first operator is a graph scan or write in its own scope.
+internal sealed class PhysicalCallBranch(PhysicalOperator child, ExecutionState input, uint id)
+    : PhysicalOperator(child.OperatorType, child, id)
+{
+    private bool _started;
+
+    public override bool GetNextTuple(ExecutionContext context)
+    {
+        if (!_started)
+        {
+            context.RestoreState(input);
+            _started = true;
+        }
+        return child.GetNextTuple(context);
     }
 }

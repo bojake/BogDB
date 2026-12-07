@@ -1768,6 +1768,9 @@ public class BogDatabase : IDisposable
     internal bool IsInMemory => _isInMemory;
     public bool IsReadOnly { get; }
     public string DatabasePath { get; }
+
+    /// <summary>Directory for database-owned files, bound to this open database for its lifetime.</summary>
+    public string StoragePath { get; }
     /// <summary>Registry of table functions registered by loaded extensions.</summary>
     public Extension.FunctionRegistry FunctionRegistry { get; }
     /// <summary>Registry of standalone table functions registered by loaded extensions.</summary>
@@ -2591,7 +2594,7 @@ public class BogDatabase : IDisposable
     /// </summary>
     private string GetIndexFilePath(string tableName, string propertyName)
     {
-        var indexDir = Path.Combine(DatabasePath, IndexDirectoryName);
+        var indexDir = Path.Combine(StoragePath, IndexDirectoryName);
         return Path.Combine(indexDir, $"{tableName}.{propertyName}.kzix");
     }
 
@@ -2645,6 +2648,8 @@ public class BogDatabase : IDisposable
         Storage.DatabaseLockManager? preAcquiredLockManager = null)
     {
         DatabasePath = path;
+        StoragePath = preAcquiredLockManager?.StoragePath ?? path;
+        path = StoragePath;
         Options = (options ?? new BogDatabaseOptions()).Clone();
         _isInMemory = string.Equals(path, ":memory:", StringComparison.OrdinalIgnoreCase);
         IsReadOnly = Options.ReadOnly;
@@ -2708,6 +2713,8 @@ public class BogDatabase : IDisposable
             if (component == ".") continue;
             if (component == "..")
             {
+                if (!Directory.Exists(current))
+                    throw new DirectoryNotFoundException($"Cannot traverse '{current}' in database path '{path}'.");
                 current = Path.GetDirectoryName(current) ?? root;
                 continue;
             }
@@ -2773,6 +2780,8 @@ public class BogDatabase : IDisposable
 
         try
         {
+            var openedPath = path;
+            path = lockManager!.StoragePath;
             // Ensure WAL is replayed/truncated before loading persisted metadata.
             var walReplayer = new WALReplayer(path);
             var replayedWalRecords = walReplayer.Replay();
@@ -2789,7 +2798,7 @@ public class BogDatabase : IDisposable
                 Storage.GraphLogReader.ApplyLog(path, nodeTables, relTables, long.MaxValue, replayStart);
             }
             BackfillRelTableMetadata(catalog, relTables);
-            var database = new BogDatabase(path, effectiveOptions, catalog, nodeTables, relTables, lockManager);
+            var database = new BogDatabase(openedPath, effectiveOptions, catalog, nodeTables, relTables, lockManager);
             lockManager = null;
             database.NormalizeLoadedValuesFromCatalog();
             if (replayedGraph || !database.TryLoadNodeIndexesFromSnapshot())
@@ -2923,9 +2932,15 @@ public class BogDatabase : IDisposable
         _columnFactory?.Dispose();
         // Release all storage file handles (data.kz, data.wal) AFTER flushing,
         // so the next Open() can read/replay them without access errors.
-        StorageManager.Dispose();
-        Catalog.Dispose();
-        BufferManager.Dispose();
+        try
+        {
+            BufferManager.Dispose();
+            Catalog.Dispose();
+        }
+        finally
+        {
+            StorageManager.Dispose();
+        }
     }
 
     public void Checkpoint()
@@ -2962,9 +2977,9 @@ public class BogDatabase : IDisposable
     private void WriteSnapshot()
     {
         StorageManager.EnsureDirectoryOwnership();
-        Directory.CreateDirectory(DatabasePath);
+        Directory.CreateDirectory(StoragePath);
 
-        var catalogPath = Path.Combine(DatabasePath, CatalogFileName);
+        var catalogPath = Path.Combine(StoragePath, CatalogFileName);
         using (var stream = new FileStream(catalogPath, FileMode.Create, FileAccess.Write, FileShare.None))
         using (var writer = new BinaryWriter(stream))
         {
@@ -2974,10 +2989,10 @@ public class BogDatabase : IDisposable
         // Flush all page-backed columns to their .kz files and write the manifest
         _columnFactory?.CheckpointAll();
 
-        var indexDataPath = Path.Combine(DatabasePath, IndexDataFileName);
+        var indexDataPath = Path.Combine(StoragePath, IndexDataFileName);
         IndexSnapshotSerializer.Write(indexDataPath, NodeIndexes, NodeTables);
 
-        var graphDataPath = Path.Combine(DatabasePath, GraphDataFileName);
+        var graphDataPath = Path.Combine(StoragePath, GraphDataFileName);
         // Publish the graph and its replay position together. A checkpoint interrupted
         // before log retirement may be followed by more commits in the same WAL.
         var position = new ColumnarTableSerializer.ReplayPosition(StorageManager.GetWAL().DatabaseId,
@@ -3208,7 +3223,7 @@ public class BogDatabase : IDisposable
 
     private bool TryLoadNodeIndexesFromSnapshot()
     {
-        var indexDataPath = Path.Combine(DatabasePath, IndexDataFileName);
+        var indexDataPath = Path.Combine(StoragePath, IndexDataFileName);
         IndexSnapshotSerializer.IndexSnapshot? snapshot;
         try
         {

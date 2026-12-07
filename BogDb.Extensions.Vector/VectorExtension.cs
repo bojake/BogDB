@@ -538,18 +538,18 @@ namespace BogDb.Extensions.Vector
 
         private static string? GetMetadataPath(BogDatabase database)
         {
-            if (string.Equals(database.DatabasePath, ":memory:", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(database.StoragePath, ":memory:", StringComparison.OrdinalIgnoreCase))
                 return null;
 
-            return Path.Combine(database.DatabasePath, "extensions", "vector.indexes.json");
+            return Path.Combine(database.StoragePath, "extensions", "vector.indexes.json");
         }
 
         private static string? GetGraphDataPath(BogDatabase database)
         {
-            if (string.Equals(database.DatabasePath, ":memory:", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(database.StoragePath, ":memory:", StringComparison.OrdinalIgnoreCase))
                 return null;
 
-            return Path.Combine(database.DatabasePath, "extensions", "vector.graphs.bin");
+            return Path.Combine(database.StoragePath, "extensions", "vector.graphs.bin");
         }
 
         private static string BuildKey(string tableName, string indexName) => $"{tableName}::{indexName}";

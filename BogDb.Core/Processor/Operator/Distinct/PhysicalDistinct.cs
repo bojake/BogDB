@@ -13,6 +13,7 @@ namespace BogDb.Core.Processor.Operator.Distinct;
 /// </summary>
 public sealed class PhysicalDistinct : PhysicalOperator
 {
+    internal int[] WildcardSlots { get; init; } = [];
     private readonly HashSet<DistinctKey> _seen = new(DistinctKeyComparer.Instance);
 
     public PhysicalDistinct(PhysicalOperator child, uint id)
@@ -24,7 +25,7 @@ public sealed class PhysicalDistinct : PhysicalOperator
     {
         while (Children[0].GetNextTuple(context))
         {
-            var key = DistinctKey.FromContext(context);
+            var key = DistinctKey.FromContext(context, WildcardSlots);
             if (_seen.Add(key))
                 return true; // first occurrence — emit
             // duplicate — skip and pull next
@@ -53,14 +54,18 @@ public sealed class PhysicalDistinct : PhysicalOperator
             Values = values;
         }
 
-        public static DistinctKey FromContext(ExecutionContext context)
+        public static DistinctKey FromContext(ExecutionContext context, int[] wildcardSlots)
         {
             if (context.CurrentProjectionRow != null)
             {
-                return new DistinctKey(
-                    DistinctKeyKind.ProjectionRow,
-                    Array.Empty<string>(),
-                    Array.ConvertAll(context.CurrentProjectionRow, TypeCoercionHelper.Normalize));
+                var values = Array.ConvertAll(context.CurrentProjectionRow, TypeCoercionHelper.Normalize);
+                // Expansion fills missing fields with null. Removing null entries from
+                // wildcard keys preserves that equality even as later rows add fields.
+                foreach (var slot in wildcardSlots)
+                    if (values[slot] is IReadOnlyDictionary<string, object?> fields)
+                        values[slot] = fields.Where(pair => pair.Value != null)
+                            .ToDictionary(pair => pair.Key.ToUpperInvariant(), pair => pair.Value);
+                return new DistinctKey(DistinctKeyKind.ProjectionRow, [], values);
             }
 
             if (context.CurrentNodeProperties != null)

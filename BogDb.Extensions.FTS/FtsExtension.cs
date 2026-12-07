@@ -272,18 +272,18 @@ public class FtsExtension : IExtension
 
     private static string? GetMetadataPath(BogDatabase database)
     {
-        if (string.Equals(database.DatabasePath, ":memory:", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(database.StoragePath, ":memory:", StringComparison.OrdinalIgnoreCase))
             return null;
 
-        return Path.Combine(database.DatabasePath, "extensions", "fts.indexes.json");
+        return Path.Combine(database.StoragePath, "extensions", "fts.indexes.json");
     }
 
     private static string? GetIndexDataPath(BogDatabase database)
     {
-        if (string.Equals(database.DatabasePath, ":memory:", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(database.StoragePath, ":memory:", StringComparison.OrdinalIgnoreCase))
             return null;
 
-        return Path.Combine(database.DatabasePath, "extensions", "fts.indexes.data.bin");
+        return Path.Combine(database.StoragePath, "extensions", "fts.indexes.data.bin");
     }
 }
 

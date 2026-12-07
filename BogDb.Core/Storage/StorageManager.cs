@@ -17,7 +17,6 @@ namespace BogDb.Core.Storage
 
         public StorageManager(string databasePath, bool readOnly = false, DatabaseLockManager? preAcquiredLockManager = null)
         {
-            _databasePath = databasePath;
             _inMemory = string.Equals(databasePath, ":memory:", StringComparison.OrdinalIgnoreCase);
             _readOnly = readOnly;
             if (!_inMemory)
@@ -31,6 +30,8 @@ namespace BogDb.Core.Storage
                 ? null
                 : preAcquiredLockManager ?? DatabaseLockManager.Acquire(databasePath);
 
+            databasePath = _lockManager?.StoragePath ?? databasePath;
+            _databasePath = databasePath;
             _shadowFile = new ShadowFile(databasePath);
             _freeSpaceManager = new FreeSpaceManager();
             _wal = new WAL(

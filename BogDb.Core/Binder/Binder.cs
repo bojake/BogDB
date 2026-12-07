@@ -381,38 +381,7 @@ public class Binder
 
     private BoundCallSubquery BindCallSubquery(ParsedCallSubquery callSubquery)
     {
-        // Save the current outer scope so we can detect correlation
-        var outerScopeNames = new HashSet<string>(Scope.GetAllNames(), StringComparer.OrdinalIgnoreCase);
-
-        // Each UNION branch can import enclosing variables through its leading WITH.
-        var correlatedVars = new List<string>();
-        var correlatedVarInfos = new List<CorrelatedVarInfo>();
         var innerQuery = callSubquery.InnerQuery;
-
-        for (int branch = 0; branch < innerQuery.GetNumSingleQueries(); branch++)
-        {
-            var single = innerQuery.GetSingleQuery(branch);
-            if (single.Clauses.FirstOrDefault() is WithClause leadingWith)
-            {
-                // The leading WITH clause imports outer variables
-                foreach (var expr in leadingWith.ProjectionBody.ProjectionExpressions)
-                {
-                    IEnumerable<string> imports = expr switch
-                    {
-                        ParsedStarExpression => outerScopeNames,
-                        ParsedVariableExpression variable when outerScopeNames.Contains(variable.VariableName) ||
-                            outerScopeNames.Any(DynamicYieldExpression.IsSlot) => [variable.VariableName],
-                        _ => []
-                    };
-                    foreach (var name in imports)
-                    {
-                        if (correlatedVars.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
-                        correlatedVars.Add(name);
-                        correlatedVarInfos.Add(ResolveCorrelatedVarInfo(name));
-                    }
-                }
-            }
-        }
 
         // Bind the inner query starting from the outer scope (for correlated access), then put
         // the outer scope back: the subquery's own WITH/RETURN clauses reshape the scope while
@@ -427,6 +396,29 @@ public class Binder
         {
             Scope.Restore(outerScope);
         }
+
+        // Derive each arm's imports from bound expressions. This includes nested
+        // expressions and the backing slots of fields supplied by YIELD *.
+        var correlated = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < boundInner.GetNumSingleQueries(); i++)
+        {
+            var branch = boundInner.GetSingleQuery(i);
+            var imports = new HashSet<string>(StringComparer.Ordinal);
+            if (branch.Clauses.FirstOrDefault() is BoundWithClause leading)
+            {
+                var body = leading.ProjectionBody;
+                foreach (var item in body.ProjectionItems)
+                    Planner.Planner.CollectReferencedVariables(item.Expression, imports, null);
+                foreach (var sort in body.OrderByElements)
+                    Planner.Planner.CollectReferencedVariables(sort.Expression, imports, null);
+                if (body.SkipExpression != null) Planner.Planner.CollectReferencedVariables(body.SkipExpression, imports, null);
+                if (body.LimitExpression != null) Planner.Planner.CollectReferencedVariables(body.LimitExpression, imports, null);
+            }
+            branch.CallImports = imports;
+            correlated.UnionWith(imports);
+        }
+        var correlatedVars = correlated.ToList();
+        var correlatedVarInfos = correlatedVars.Select(ResolveCorrelatedVarInfo).ToList();
 
         // Collect output column names from the inner query's RETURN clause
         var outputColumnNames = new List<string>();

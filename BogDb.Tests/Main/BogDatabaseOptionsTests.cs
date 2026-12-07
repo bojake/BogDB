@@ -5,6 +5,7 @@ using System.IO;
 using System.Reflection;
 using System.Text.Json;
 using System.Threading.Tasks;
+using BogDb.Core.Catalog;
 using BogDb.Core.Common;
 using BogDb.Core.Main;
 using BogDb.Core.Storage;
@@ -367,6 +368,128 @@ public sealed class BogDatabaseOptionsTests
             Assert.Equal("other", Assert.Single(second.Catalog.GetSequenceEntries()).Name);
             using var reader = new BogConnection(second);
             Assert.Equal(70L, reader.Query("RETURN nextval('other')").GetNext().GetValue(0));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // Move the directory after the checkpoint has opened catalog.bin and before
+    // it opens the graph and index files. No timing or background thread is needed.
+    private sealed class MoveDuringSerialization(Action move)
+        : TableCatalogEntry(CatalogEntryType.NODE_TABLE_ENTRY, "checkpoint_marker")
+    {
+        private bool _moved;
+        public override TableType GetTableType() => TableType.NODE;
+        public override TableCatalogEntry Copy() => new NodeTableCatalogEntry(Name, 0);
+
+        public override void Serialize(BinaryWriter writer)
+        {
+            if (!_moved)
+            {
+                move();
+                _moved = true;
+            }
+            base.Serialize(writer);
+            writer.Write(0u); // NodeTableCatalogEntry.PrimaryKeyPropertyID
+        }
+    }
+
+    [Fact]
+    public void DirectoryReplacedDuringCheckpointKeepsItsOwnGraphAfterReopen()
+    {
+        if (OperatingSystem.IsWindows()) return; // An open writer denies directory moves.
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var backup = Path.Combine(root, "backup");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            foreach (var (path, id) in new[] { (live, 11), (backup, 22) })
+            {
+                using var seed = BogDatabase.Open(path);
+                using var conn = new BogConnection(seed);
+                Assert.True(conn.Query("CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))").IsSuccess);
+                Assert.True(conn.Query($"CREATE (:P {{id:{id}}})").IsSuccess);
+            }
+
+            using (var db = BogDatabase.Open(live))
+            {
+                db.Catalog.CreateTableEntry(Core.Transaction.Transaction.DUMMY_TRANSACTION, new MoveDuringSerialization(() =>
+                {
+                    Directory.Move(live, archive);
+                    Directory.Move(backup, live);
+                }));
+                try
+                {
+                    db.Checkpoint();
+                    Assert.True(Directory.Exists(archive));
+                }
+                finally
+                {
+                    if (Directory.Exists(archive))
+                    {
+                        Directory.Move(live, backup);
+                        Directory.Move(archive, live);
+                    }
+                }
+            }
+            using var restored = BogDatabase.Open(backup);
+            using var reader = new BogConnection(restored);
+            Assert.Equal(22L, reader.Query("MATCH (p:P) RETURN p.id").GetNext().GetInt64(0));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void RestoredCopyWithTheSameLockTokenRejectsTheOldWriter()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var backup = Path.Combine(root, "backup");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            using (var db = BogDatabase.Open(live))
+            using (var conn = new BogConnection(db))
+            {
+                Assert.True(conn.Query("CREATE SEQUENCE original START 10").IsSuccess);
+                using var copy = Process.Start(new ProcessStartInfo("cp") { ArgumentList = { "-R", live, backup } })!;
+                copy.WaitForExit();
+                Assert.Equal(0, copy.ExitCode);
+                Assert.True(conn.Query("CREATE SEQUENCE later START 20").IsSuccess);
+                Directory.Move(live, archive);
+                Directory.Move(backup, live);
+                try
+                {
+                    Assert.Throws<IOException>(db.Checkpoint);
+                    Assert.False(conn.Query("RETURN nextval('original')").IsSuccess);
+                }
+                finally
+                {
+                    Directory.Move(live, backup);
+                    Directory.Move(archive, live);
+                }
+            }
+            using var restored = BogDatabase.Open(backup);
+            using var reader = new BogConnection(restored);
+            Assert.Equal("original", Assert.Single(restored.Catalog.GetSequenceEntries()).Name);
+            Assert.Equal(10L, reader.Query("RETURN nextval('original')").GetNext().GetInt64(0));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void SymlinkTargetCannotTraverseARegularFileBeforeDotDot()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            using (BogDatabase.Open(Path.Combine(root, "db"))) { }
+            File.WriteAllText(Path.Combine(root, "file"), "");
+            var link = Path.Combine(root, "link");
+            Directory.CreateSymbolicLink(link, "file/../db");
+            Assert.Throws<DirectoryNotFoundException>(() => BogDatabase.Open(link));
         }
         finally { Directory.Delete(root, true); }
     }
