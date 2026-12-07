@@ -26,9 +26,7 @@ namespace BogDb.Core.Storage
 
             // Acquire the database write lock BEFORE opening any storage files.
             // For in-memory databases, Acquire() returns null (no lock needed).
-            _lockManager = _readOnly
-                ? null
-                : preAcquiredLockManager ?? DatabaseLockManager.Acquire(databasePath);
+            _lockManager = preAcquiredLockManager ?? (_readOnly ? null : DatabaseLockManager.Acquire(databasePath));
 
             databasePath = _lockManager?.StoragePath ?? databasePath;
             _databasePath = databasePath;

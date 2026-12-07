@@ -29,6 +29,11 @@ namespace BogDb.Core.Storage
         private readonly object _gate = new();
         private readonly byte[] _ownership = Guid.NewGuid().ToByteArray();
         private DirectoryStream? _directory;
+        private SafeFileHandle? _windowsDirectory;
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle OpenDirectory(string path, uint access, FileShare share, IntPtr security,
+            FileMode mode, uint flags, IntPtr template);
         private UnixFileStatus _directoryIdentity;
         private UnixFileStatus _lockIdentity;
         internal string StoragePath { get; private set; }
@@ -122,19 +127,8 @@ namespace BogDb.Core.Storage
                 _lockStream.Flush();
                 if (!OperatingSystem.IsWindows())
                 {
-                    _directory = opendir(_databasePath);
-                    if (_directory.IsInvalid)
-                        throw new IOException("Cannot pin the database directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
-                    int fd = dirfd(_directory);
-                    if (FStat(fd, out _directoryIdentity) != 0)
-                        throw new IOException("Cannot identify the locked database directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
-                    // Darwin exposes persistent file-ID paths; Linux exposes the open
-                    // descriptor in procfs. Both continue to address the original directory.
-                    StoragePath = OperatingSystem.IsMacOS()
-                        ? FormattableString.Invariant($"/.vol/{_directoryIdentity.Device}/{_directoryIdentity.Inode}")
-                        : OperatingSystem.IsLinux() ? $"/proc/self/fd/{fd}" : $"/dev/fd/{fd}";
-                    if (Stat(StoragePath, out var pinned) != 0 || !_directoryIdentity.SameFile(pinned) ||
-                        FStat(_lockStream.SafeFileHandle.DangerousGetHandle(), out _lockIdentity) != 0 ||
+                    PinUnixDirectory();
+                    if (FStat(_lockStream.SafeFileHandle.DangerousGetHandle(), out _lockIdentity) != 0 ||
                         Stat(Path.Combine(StoragePath, LockFileName), out var found) != 0 || !_lockIdentity.SameFile(found))
                         throw new IOException("Cannot address the directory containing the database lock.");
                 }
@@ -147,6 +141,46 @@ namespace BogDb.Core.Storage
                 _lockStream.Dispose();
                 throw;
             }
+        }
+
+        internal static DatabaseLockManager PinReadDirectory(string path)
+        {
+            var pin = new DatabaseLockManager(path);
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    // FILE_FLAG_BACKUP_SEMANTICS opens the directory itself. Omit delete sharing.
+                    pin._windowsDirectory = OpenDirectory(path, 0, FileShare.ReadWrite, IntPtr.Zero,
+                        FileMode.Open, 0x02000000, IntPtr.Zero);
+                    if (pin._windowsDirectory.IsInvalid)
+                        throw new IOException("Cannot pin the database directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
+                }
+                else pin.PinUnixDirectory();
+                return pin;
+            }
+            catch
+            {
+                pin.Dispose();
+                throw;
+            }
+        }
+
+        private void PinUnixDirectory()
+        {
+            _directory = opendir(_databasePath);
+            if (_directory.IsInvalid)
+                throw new IOException("Cannot pin the database directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
+            int fd = dirfd(_directory);
+            if (FStat(fd, out _directoryIdentity) != 0)
+                throw new IOException("Cannot identify the locked database directory.", new Win32Exception(Marshal.GetLastPInvokeError()));
+            // Darwin exposes persistent file-ID paths; Linux exposes the open
+            // descriptor in procfs. Both continue to address the original directory.
+            StoragePath = OperatingSystem.IsMacOS()
+                ? FormattableString.Invariant($"/.vol/{_directoryIdentity.Device}/{_directoryIdentity.Inode}")
+                : OperatingSystem.IsLinux() ? $"/proc/self/fd/{fd}" : $"/dev/fd/{fd}";
+            if (Stat(StoragePath, out var pinned) != 0 || !_directoryIdentity.SameFile(pinned))
+                throw new IOException("Cannot address the pinned database directory.");
         }
 
         private void WriteLockInfo()
@@ -243,11 +277,12 @@ namespace BogDb.Core.Storage
                 if (_disposed) return;
                 _disposed = true;
 
-                bool ownsPath = OwnsDirectoryPath();
+                bool ownsPath = _lockStream != null && OwnsDirectoryPath();
                 if (ownsPath) TryDeleteFile(Path.Combine(StoragePath, LockInfoFileName));
                 _lockStream?.Dispose();
                 _lockStream = null;
                 _directory?.Dispose();
+                _windowsDirectory?.Dispose();
                 // Keep the lock file: deleting it after releasing its handle could
                 // unlink a new writer's lock, allowing a third writer into the database.
             }

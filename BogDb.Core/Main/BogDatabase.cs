@@ -2671,7 +2671,7 @@ public class BogDatabase : IDisposable
         _columnFactory = new Storage.Table.ColumnFactory(BufferManager, path, _isInMemory);
         BindTablePersistenceSurfaces();
         RegisterCatalogTableFunctions();
-        if (!_isInMemory) Catalog.OpenSequenceStore(path, preAcquiredLockManager);
+        if (!_isInMemory) Catalog.OpenSequenceStore(path, IsReadOnly ? null : preAcquiredLockManager);
         Sequences = new(Catalog, IsReadOnly);
         Function.Sequence.SequenceFunctions.RegisterFor(ScalarFunctionRegistry, Sequences);
     }
@@ -2749,30 +2749,43 @@ public class BogDatabase : IDisposable
             if (!Directory.Exists(path))
                 throw new DirectoryNotFoundException($"Database directory '{path}' does not exist.");
 
-            var catalog = LoadCatalog(path) ?? new CatalogModel();
-            var (nodeTables, relTables, replayStart) = LoadGraphData(path);
-
-            bool replayedGraph = false;
-            if (effectiveOptions.ReadCommittedRecoveryState)
+            var openedPath = path;
+            var pin = Storage.DatabaseLockManager.PinReadDirectory(path);
+            BogDatabase? database = null;
+            try
             {
-                var walReplayer = new WALReplayer(path);
-                var replayedWalRecords = walReplayer.ReadCommittedRecordsWithoutTruncation();
-                ApplyRecoveredCatalogRecords(catalog, nodeTables, relTables, replayedWalRecords);
+                path = pin.StoragePath;
+                var catalog = LoadCatalog(path) ?? new CatalogModel();
+                var (nodeTables, relTables, replayStart) = LoadGraphData(path);
 
-                var maxCommittedGraphLogOffset = GetMaxCommittedGraphLogOffset(replayedWalRecords);
-                if (maxCommittedGraphLogOffset > replayStart)
+                bool replayedGraph = false;
+                if (effectiveOptions.ReadCommittedRecoveryState)
                 {
-                    Storage.GraphLogReader.ApplyLog(path, nodeTables, relTables, maxCommittedGraphLogOffset, replayStart);
-                    replayedGraph = true;
-                }
-            }
+                    var walReplayer = new WALReplayer(path);
+                    var replayedWalRecords = walReplayer.ReadCommittedRecordsWithoutTruncation();
+                    ApplyRecoveredCatalogRecords(catalog, nodeTables, relTables, replayedWalRecords);
 
-            BackfillRelTableMetadata(catalog, relTables);
-            var database = new BogDatabase(path, effectiveOptions, catalog, nodeTables, relTables);
-            database.NormalizeLoadedValuesFromCatalog();
-            if (replayedGraph || !database.TryLoadNodeIndexesFromSnapshot())
-                database.RebuildNodeIndexesFromCatalog();
-            return database;
+                    var maxCommittedGraphLogOffset = GetMaxCommittedGraphLogOffset(replayedWalRecords);
+                    if (maxCommittedGraphLogOffset > replayStart)
+                    {
+                        Storage.GraphLogReader.ApplyLog(path, nodeTables, relTables, maxCommittedGraphLogOffset, replayStart);
+                        replayedGraph = true;
+                    }
+                }
+
+                BackfillRelTableMetadata(catalog, relTables);
+                database = new BogDatabase(openedPath, effectiveOptions, catalog, nodeTables, relTables, pin);
+                database.NormalizeLoadedValuesFromCatalog();
+                if (replayedGraph || !database.TryLoadNodeIndexesFromSnapshot())
+                    database.RebuildNodeIndexesFromCatalog();
+                return database;
+            }
+            catch
+            {
+                if (database == null) pin.Dispose();
+                else database.DisposeStorage();
+                throw;
+            }
         }
 
         Directory.CreateDirectory(path);
@@ -2974,17 +2987,35 @@ public class BogDatabase : IDisposable
     internal bool PersistState()
         => _isInMemory || IsReadOnly || TransactionManager.TryPersistSnapshot(WriteSnapshot);
 
+    // The WAL commit is already durable. Snapshot failure leaves the recovery logs in place.
+    internal void CheckpointAfterCommit()
+    {
+        try { PersistState(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            System.Diagnostics.Trace.TraceWarning("Database committed; checkpoint deferred: {0}", ex);
+        }
+    }
+
     private void WriteSnapshot()
     {
         StorageManager.EnsureDirectoryOwnership();
         Directory.CreateDirectory(StoragePath);
 
         var catalogPath = Path.Combine(StoragePath, CatalogFileName);
-        using (var stream = new FileStream(catalogPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        using (var writer = new BinaryWriter(stream))
+        var stagedCatalog = catalogPath + ".tmp";
+        try
         {
-            Catalog.Serialize(writer);
+            using (var stream = new FileStream(stagedCatalog, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new BinaryWriter(stream))
+            {
+                Catalog.Serialize(writer);
+                writer.Flush();
+                stream.Flush(true);
+            }
+            File.Move(stagedCatalog, catalogPath, overwrite: true);
         }
+        finally { File.Delete(stagedCatalog); }
 
         // Flush all page-backed columns to their .kz files and write the manifest
         _columnFactory?.CheckpointAll();
@@ -3035,7 +3066,7 @@ public class BogDatabase : IDisposable
         var catalogPath = Path.Combine(databasePath, CatalogFileName);
         if (!File.Exists(catalogPath)) return null;
 
-        using var stream = new FileStream(catalogPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = new FileStream(catalogPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         using var reader = new BinaryReader(stream);
         return CatalogModel.Deserialize(reader);
     }

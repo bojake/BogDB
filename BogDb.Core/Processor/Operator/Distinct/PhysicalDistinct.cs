@@ -62,9 +62,7 @@ public sealed class PhysicalDistinct : PhysicalOperator
                 // Expansion fills missing fields with null. Removing null entries from
                 // wildcard keys preserves that equality even as later rows add fields.
                 foreach (var slot in wildcardSlots)
-                    if (values[slot] is IReadOnlyDictionary<string, object?> fields)
-                        values[slot] = fields.Where(pair => pair.Value != null)
-                            .ToDictionary(pair => pair.Key.ToUpperInvariant(), pair => pair.Value);
+                    values[slot] = YieldProjection.GroupKey(values[slot]);
                 return new DistinctKey(DistinctKeyKind.ProjectionRow, [], values);
             }
 

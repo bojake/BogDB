@@ -25,6 +25,8 @@ public class ExecutionContext
     public MemoryManager MemoryManager { get; }
     internal QueryMetricsContext? QueryMetrics { get; set; }
     internal Dictionary<string, HashSet<string>> YieldColumns { get; } = new();
+    internal IReadOnlyList<Binder.DynamicYieldExpression> PerRowExports { get; set; } = [];
+    internal HashSet<string> InferredUnionSlots { get; } = new();
     internal Dictionary<string, Func<bool>> AdvanceYieldSources { get; } = new();
     internal Dictionary<IReadOnlyList<Binder.BoundProjectionItem>, int> UnionMinimumWidths { get; } = new();
 
@@ -62,12 +64,16 @@ public class ExecutionContext
 
         foreach (var name in names)
         {
-            if (slot.ConflictingNames.Contains(name) || slot.ConflictingNames.Any(peer =>
-                    YieldColumns.TryGetValue(peer, out var other) && other.Contains(name)))
+            if (HasYieldConflict(slot, name))
                 throw new InvalidOperationException($"Variable {name} already exists in scope.");
             columns.Add(name);
         }
     }
+
+    internal bool HasYieldConflict(Binder.DynamicYieldExpression slot, string name) =>
+        slot.ConflictingNames.Contains(name) || slot.ConflictingNames.Any(peer =>
+            YieldColumns.TryGetValue(peer, out var other) && other.Contains(name));
+
     public object? CurrentNodeId { get; set; }
     public IReadOnlyDictionary<string, object?>? ParameterBindings { get; set; }
     public Dictionary<string, object?>? CurrentScalarBindings { get; set; }
@@ -90,6 +96,20 @@ public class ExecutionContext
     }
 
     // Phase 6 extensions: Cancellation token sources and memory trackers
+
+    internal void ProjectGraphAliases(IReadOnlyList<(string Source, string Target)> aliases)
+    {
+        if (aliases.Count == 0) return;
+        // Read every source before assigning targets (WITH a AS b, b AS a).
+        var bindings = aliases.Select(pair => (pair.Target, Id: CurrentVariableIds?.GetValueOrDefault(pair.Source),
+            Properties: CurrentVariableProperties?.GetValueOrDefault(pair.Source))).ToArray();
+        foreach (var (name, id, properties) in bindings)
+        {
+            (CurrentVariableIds ??= new())[name] = id!;
+            if (properties != null) (CurrentVariableProperties ??= new())[name] = properties;
+            else CurrentVariableProperties?.Remove(name);
+        }
+    }
 
     public ExecutionState CaptureState()
     {

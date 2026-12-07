@@ -494,6 +494,100 @@ public sealed class BogDatabaseOptionsTests
         finally { Directory.Delete(root, true); }
     }
 
+    private static void SeedRecoveryDatabase(string path, int id)
+    {
+        using var db = BogDatabase.Open(path);
+        using var conn = new BogConnection(db);
+        Assert.True(conn.Query("CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))").IsSuccess);
+        Assert.True(conn.Query($"CREATE (:P {{id:{id}}})").IsSuccess);
+    }
+
+    [Theory]
+    [InlineData("exit-after-stale-write")]
+    [InlineData("exit-after-stale-commit")]
+    [InlineData("exit-during-catalog-checkpoint")]
+    public async Task DirectoryReplacementAndProcessExitPreserveBothCommittedGraphs(string operation)
+    {
+        if (OperatingSystem.IsWindows()) return; // An open writer denies the rename.
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        var backup = Path.Combine(root, "backup");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            SeedRecoveryDatabase(backup, 22);
+            using var child = StartProcessHost(operation, live, archive, backup);
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            foreach (var (path, id) in new[] { (archive, 11L), (live, 22L) })
+            {
+                using var db = BogDatabase.Open(path);
+                using var conn = new BogConnection(db);
+                Assert.Equal(id, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task ReadOnlyRecoveryUsesTheDirectoryItOpenedForTheCatalog()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var backup = Path.Combine(root, "backup");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            SeedRecoveryDatabase(backup, 22);
+            var catalog = Path.Combine(live, "catalog.bin");
+            var bytes = File.ReadAllBytes(catalog);
+            File.Delete(catalog);
+            using var fifo = Process.Start(new ProcessStartInfo("mkfifo") { ArgumentList = { catalog } })!;
+            await fifo.WaitForExitAsync();
+            Assert.Equal(0, fifo.ExitCode);
+            var openingReader = Task.Run(() => BogDatabase.Open(live,
+                new BogDatabaseOptions().WithReadOnly().WithReadCommittedRecoveryState()));
+            // Opening the FIFO's writer establishes that the reader opened the original catalog.
+            await Task.Run(() =>
+            {
+                using var writer = new FileStream(catalog, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                Directory.Move(live, Path.Combine(root, "archive"));
+                Directory.Move(backup, live);
+                writer.Write(bytes);
+            }).WaitAsync(TimeSpan.FromSeconds(15));
+            using var db = await openingReader.WaitAsync(TimeSpan.FromSeconds(15));
+            using var conn = new BogConnection(db);
+            Assert.Equal(11L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void AutomaticCheckpointFailurePreservesTheCommittedQueryOutcome()
+    {
+        var path = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            SeedRecoveryDatabase(path, 11);
+            using var db = BogDatabase.Open(path);
+            using var conn = new BogConnection(db);
+            var staged = Path.Combine(path, "graph-data.bin.tmp");
+            Directory.CreateDirectory(staged); // Prevent graph snapshot staging after WAL commit.
+            try
+            {
+                var write = conn.Query("CREATE (:P {id:99})");
+                Assert.True(write.IsSuccess, write.ErrorMessage);
+                using var recovered = BogDatabase.Open(path, new BogDatabaseOptions().WithReadOnly().WithReadCommittedRecoveryState());
+                using var reader = new BogConnection(recovered);
+                Assert.Single(reader.Query("MATCH (p:P {id:99}) RETURN p.id"));
+            }
+            finally { Directory.Delete(staged); }
+        }
+        finally { Directory.Delete(path, true); }
+    }
+
     private static Process StartProcessHost(params string[] args)
     {
         var helperDllPath = GetProcessHostDllPath();

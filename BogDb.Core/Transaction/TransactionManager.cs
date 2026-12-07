@@ -59,9 +59,11 @@ namespace BogDb.Core.Transaction
                                     "Cannot start a new write transaction in the system. " +
                                     "Only one write transaction at a time is allowed in the system.");
                             }
+                            if (type == TransactionType.WRITE)
+                                _storageManager.EnsureDirectoryOwnership();
                             var transaction = new Transaction(type, ++_lastTransactionID, _lastTimestamp);
                             _activeTransactions.Add(transaction);
-                            
+
                             // Log BEGIN_TRANSACTION to the WAL (C++ parity: wal_replayer.cpp)
                             if (type == TransactionType.WRITE)
                             {
@@ -97,6 +99,7 @@ namespace BogDb.Core.Transaction
                     case TransactionType.RECOVERY:
                     case TransactionType.WRITE:
                     {
+                        _storageManager.EnsureDirectoryOwnership();
                         _lastTimestamp++;
                         transaction.Commit(_lastTimestamp);
                         transaction.CommitVersionedChanges();

@@ -152,6 +152,8 @@ public sealed class Planner
             var next = PlanSingleQuery(query.GetSingleQuery(i), preBoundVariables);
             var leftColumns = query.GetSingleQuery(0).ReturnClause?.Items;
             var rightColumns = query.GetSingleQuery(i).ReturnClause?.Items;
+            if ((leftColumns == null) != (rightColumns == null))
+                throw new InvalidOperationException("UNION branches must return the same number of columns.");
             if (leftColumns != null && rightColumns != null &&
                 !leftColumns.Concat(rightColumns).Any(item => DynamicYieldExpression.IsSlot(item.ColumnName)) &&
                 leftColumns.Count != rightColumns.Count)
@@ -317,8 +319,7 @@ public sealed class Planner
 
                 current = PlanProjectionBody(withClause.ProjectionBody, current);
                 currentVars = withClause.ProjectionBody.ProjectionItems
-                    .Select(item => item.Expression is VariableExpression variable &&
-                        (variable.QueryNode != null || variable.QueryRel != null) ? variable.VariableName : item.ColumnName)
+                    .Select(item => item.ColumnName)
                     .ToHashSet(StringComparer.Ordinal);
                 if (withClause.WherePredicate != null)
                 {
@@ -892,7 +893,7 @@ public sealed class Planner
                 shared.Add(variable);
         }
 
-        return new Operator.LogicalOptionalJoin(left, right, shared);
+        return new Operator.LogicalOptionalJoin(left, right, shared) { NullableVariables = rightVars.Except(shared).ToArray() };
     }
 
     /// <summary>
@@ -1536,7 +1537,7 @@ public sealed class Planner
         foreach (var item in setClause.SetItems)
         {
             bool targetsRel = item is BoundComparisonExpression comp && (
-                comp.Left is PropertyExpression prop && relVars.Contains(prop.NodeVariableName) ||
+                comp.Left is PropertyExpression prop && (prop.OwnerIsRelationship ?? relVars.Contains(prop.NodeVariableName)) ||
                 comp.Left is VariableExpression variable &&
                     (variable.QueryRel != null || relVars.Contains(variable.VariableName)));
             current = targetsRel

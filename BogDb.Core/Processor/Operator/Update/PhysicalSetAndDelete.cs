@@ -51,6 +51,8 @@ public sealed class PhysicalSetNodeProperty : PhysicalOperator
 
             var varName = propExpr.NodeVariableName;
             var propName = propExpr.PropertyName;
+            if (context.CurrentVariableIds?.TryGetValue(varName, out var boundId) == true && boundId == null)
+                continue;
             var rawValue = ExpressionExecutionHelper.Evaluate(comp.Right, context);
             object? assignedValue = null;
             var owner = Main.NodeProperties.Owner(context, varName) ?? propExpr.TableName;

@@ -61,6 +61,15 @@ internal sealed class YieldProjection
         return row;
     }
 
+    // Missing and explicit null fields have the same value after wildcard expansion.
+    internal static object? GroupKey(object? value)
+    {
+        if (value is PositionalYieldRow pending) pending.ResolveNames();
+        return value is IReadOnlyDictionary<string, object?> fields
+            ? fields.Where(pair => pair.Value != null).ToDictionary(pair => pair.Key.ToUpperInvariant(), pair => pair.Value)
+            : value;
+    }
+
     internal static void ObserveRow(IReadOnlyList<string> slots, object[] row, ExecutionContext context)
     {
         for (int i = 0; i < slots.Count; i++)
@@ -72,4 +81,34 @@ internal sealed class YieldProjection
             fields.UnionWith(map.Keys);
         }
     }
+}
+
+/// <summary>A fallback UNION row retains its ordinal values while its exported schema is being inferred.</summary>
+internal sealed class PositionalYieldRow(HashSet<string> columns, object?[] values, Action resolveNames)
+    : IReadOnlyDictionary<string, object?>
+{
+    internal void ResolveNames() => resolveNames();
+    public IEnumerable<string> Keys => columns.Take(values.Length);
+    public IEnumerable<object?> Values => values;
+    public int Count => values.Length;
+    public bool ContainsKey(string key) => TryGetValue(key, out _);
+    public object? this[string key] => TryGetValue(key, out var value) ? value : throw new KeyNotFoundException(key);
+    public bool TryGetValue(string key, out object? value)
+    {
+        int i = 0;
+        foreach (var name in Keys)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(name, key))
+            {
+                value = values[i];
+                return true;
+            }
+            i++;
+        }
+        value = null;
+        return false;
+    }
+    public IEnumerator<KeyValuePair<string, object?>> GetEnumerator() =>
+        Keys.Zip(values, KeyValuePair.Create).GetEnumerator();
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }

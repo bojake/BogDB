@@ -148,7 +148,8 @@ public sealed class PhysicalAggregate : PhysicalOperator
             for (int k = 0; k < _keyItems.Count; k++)
                 keyVals[k] = TypeCoercionHelper.Normalize(
                     ExpressionExecutionHelper.Evaluate(_keyItems[k].Expression, context));
-            var key = new GroupKey(keyVals);
+            var key = new GroupKey(keyVals.Select((value, i) => _keyItems[i].Expression is DynamicYieldExpression
+                ? YieldProjection.GroupKey(value) : value).ToArray());
 
             if (!groups.TryGetValue(key, out var state))
             {
@@ -227,10 +228,10 @@ public sealed class PhysicalAggregate : PhysicalOperator
 
             var name = ve.VariableName;
             if (context.CurrentVariableIds != null && context.CurrentVariableIds.TryGetValue(name, out var id))
-                (state.CarriedIds ??= new Dictionary<string, object>())[name] = id;
+                (state.CarriedIds ??= new Dictionary<string, object>())[item.ColumnName] = id;
             if (context.CurrentVariableProperties != null &&
                 context.CurrentVariableProperties.TryGetValue(name, out var props))
-                (state.CarriedProps ??= new Dictionary<string, Dictionary<string, object>>())[name] = props;
+                (state.CarriedProps ??= new Dictionary<string, Dictionary<string, object>>())[item.ColumnName] = props;
         }
     }
 

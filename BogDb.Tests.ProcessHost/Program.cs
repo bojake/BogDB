@@ -11,6 +11,44 @@ try
 {
     switch (args[0])
     {
+        case "exit-during-catalog-checkpoint":
+        case "exit-after-stale-commit":
+        case "exit-after-stale-write":
+        {
+            var db = BogDatabase.Open(args[1]);
+            void Replace()
+            {
+                Directory.Move(args[1], args[2]);
+                Directory.Move(args[3], args[1]);
+            }
+            if (args[0] == "exit-during-catalog-checkpoint")
+            {
+                db.Catalog.CreateTableEntry(BogDb.Core.Transaction.Transaction.DUMMY_TRANSACTION,
+                    new CrashDuringSerialization(() => { Replace(); Environment.Exit(0); }));
+                db.Checkpoint();
+                throw new InvalidOperationException("Checkpoint never serialized the catalog entry.");
+            }
+            var conn = new BogConnection(db);
+            if (args[0] == "exit-after-stale-commit")
+            {
+                conn.BeginWriteTransaction();
+                var staged = conn.Query("CREATE (:P {id:99})");
+                if (!staged.IsSuccess) throw new InvalidOperationException(staged.ErrorMessage);
+                Replace();
+                try { conn.Commit(); }
+                catch (IOException ex) when (ex.Message.Contains("moved or replaced"))
+                {
+                    Environment.Exit(0);
+                }
+                throw new InvalidOperationException("Stale transaction committed.");
+            }
+            Replace();
+            var write = conn.Query("CREATE (:P {id:99})");
+            if (write.IsSuccess || !write.ErrorMessage.Contains("moved or replaced"))
+                throw new InvalidOperationException($"Unexpected write result: {write.ErrorMessage}");
+            Environment.Exit(0);
+            return 0;
+        }
         case "replace-sequence-directory-and-exit":
         case "advance-sequence-and-exit":
         {
@@ -130,4 +168,11 @@ static async Task<int> RunReadOnlyQueryAsync(string[] args)
     }));
 
     return 0;
+}
+internal sealed class CrashDuringSerialization(Action interrupt)
+    : BogDb.Core.Catalog.TableCatalogEntry(BogDb.Core.Catalog.CatalogEntryType.NODE_TABLE_ENTRY, "crash_marker")
+{
+    public override BogDb.Core.Common.TableType GetTableType() => BogDb.Core.Common.TableType.NODE;
+    public override BogDb.Core.Catalog.TableCatalogEntry Copy() => new BogDb.Core.Catalog.NodeTableCatalogEntry(Name, 0);
+    public override void Serialize(BinaryWriter writer) => interrupt();
 }

@@ -467,7 +467,8 @@ public sealed class PlanMapper
     {
         var left = MapOperator(logicalOperator.GetChild(0));
         var right = MapOperator(logicalOperator.GetChild(1));
-        return new OptionalJoin(left, right, logicalOperator.SharedVariables, GetNextOperatorID());
+        return new OptionalJoin(left, right, logicalOperator.SharedVariables, GetNextOperatorID())
+            { NullableVariables = logicalOperator.NullableVariables };
     }
 
     private PhysicalOperator MapLogicalHashJoinToPhysical(LogicalValueJoin logicalOperator)
@@ -551,7 +552,8 @@ public sealed class PlanMapper
         var left  = MapPipeline(logicalOperator.GetChild(0));
         var right = MapPipeline(logicalOperator.GetChild(1));
         var union = (LogicalUnionAll)logicalOperator;
-        if (union.LeftColumns?.Any(item => DynamicYieldExpression.IsSlot(item.ColumnName)) == true ||
+        if (union.LeftColumns?.Any(item => DynamicYieldExpression.IsSlot(item.ColumnName) ||
+                item.Expression is VariableExpression { IsGraphEntity: true }) == true ||
             union.RightColumns?.Any(item => DynamicYieldExpression.IsSlot(item.ColumnName)) == true)
             return new PhysicalYieldUnion(left, right, union.LeftColumns ?? [], union.RightColumns ?? [], GetNextOperatorID());
         return new PhysicalUnionAll(left, right, GetNextOperatorID());

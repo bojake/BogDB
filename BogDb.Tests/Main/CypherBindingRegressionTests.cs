@@ -538,6 +538,109 @@ public sealed class CypherBindingRegressionTests : IDisposable
         }
     }
 
+    private void SeedThreeNodes()
+    {
+        Run("CREATE NODE TABLE P(id INT64, tag INT64, PRIMARY KEY(id))");
+        Run("UNWIND [1,2,3] AS k CREATE (:P {id:k})");
+    }
+
+    [Fact]
+    public void RenamedNodeAndReusedLocalNameHaveIndependentIdentities()
+    {
+        SeedThreeNodes();
+        var rows = Run("MATCH (p:P {id:1}) CALL { WITH p AS x MATCH (p:P) SET p.tag=x.id " +
+            "RETURN x.id AS original,p.id AS local } RETURN original,local ORDER BY local");
+        Assert.Equal(new long[] { 1, 2, 3 }, rows.Select(r => r.GetInt64(1)));
+        Assert.All(rows, r => Assert.Equal(1L, r.GetInt64(0)));
+        Assert.Equal(3L, Run("MATCH (p:P {tag:1}) RETURN count(*)").GetNext().GetInt64(0));
+    }
+
+    [Fact]
+    public void OptionalMatchWithNoSharedKeysUpdatesAllMatchesAndPreservesAnUnmatchedRow()
+    {
+        SeedThreeNodes();
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 7L }));
+        var rows = Run("CALL one() YIELD * CALL { WITH v OPTIONAL MATCH (q:P) SET q.tag=v RETURN q.id AS w } " +
+            "RETURN w ORDER BY w");
+        Assert.Equal(new long[] { 1, 2, 3 }, rows.Select(r => r.GetInt64(0)));
+        Assert.Equal(3L, Run("MATCH (p:P {tag:7}) RETURN count(*)").GetNext().GetInt64(0));
+        Assert.Null(Assert.Single(Run("WITH 1 AS k OPTIONAL MATCH (q:P {id:99}) RETURN q.id")).GetValue(0));
+        Assert.Null(Assert.Single(Run("MATCH (p:P {id:1}) WITH p.id AS k OPTIONAL MATCH (p:P {id:99}) " +
+            "SET p.tag=88 RETURN p.id")).GetValue(0));
+        Assert.Empty(Run("MATCH (p:P {tag:88}) RETURN p.id"));
+    }
+
+    [Fact]
+    public void WildcardUnionExportsTheNodeIdentityFromEachBranch()
+    {
+        SeedThreeNodes();
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 17L }));
+        Run("CALL { MATCH (p:P {id:1}) CALL one() YIELD * RETURN * UNION ALL " +
+            "MATCH (q:P {id:2}) CALL one() YIELD * RETURN * } SET p.tag=v RETURN p.id");
+        Assert.Equal(new long[] { 1, 2 }, Run("MATCH (p:P {tag:17}) RETURN p.id ORDER BY p.id").Select(r => r.GetInt64(0)));
+        Run("CALL { CALL one() YIELD * MATCH (p:P {id:2}) RETURN * UNION ALL " +
+            "CALL one() YIELD * MATCH (q:P {id:3}) RETURN * } SET p.tag=19 RETURN p.id");
+        Assert.Equal(new long[] { 2, 3 }, Run("MATCH (p:P {tag:19}) RETURN p.id ORDER BY p.id").Select(r => r.GetInt64(0)));
+    }
+
+    [Fact]
+    public void WildcardUnionExportsIndividualParallelRelationshipIdentities()
+    {
+        SeedThreeNodes();
+        Run("CREATE REL TABLE R(FROM P TO P,w INT64)");
+        Run("UNWIND [1,2,3] AS k MATCH (a:P {id:1}),(b:P {id:2}) CREATE (a)-[:R {w:k}]->(b)");
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 17L }));
+        Run("CALL { MATCH ()-[r:R]->() WHERE r.w=1 WITH r CALL one() YIELD * RETURN * UNION ALL " +
+            "MATCH ()-[s:R]->() WHERE s.w=2 WITH s CALL one() YIELD * RETURN * } SET r.w=v RETURN r.w");
+        Assert.Equal(new long[] { 3, 17, 17 }, Run("MATCH ()-[r:R]->() RETURN r.w ORDER BY r.w").Select(r => r.GetInt64(0)));
+    }
+
+    [Theory]
+    [InlineData("RETURN 7 AS x UNION ALL CREATE (:P {id:4})")]
+    [InlineData("CREATE (:P {id:4}) UNION RETURN 7 AS x")]
+    public void WriteOnlyUnionArmIsRejectedBeforeAnyMutation(string query)
+    {
+        SeedThreeNodes();
+        Assert.Contains("same number of columns", _conn.Query(query).ErrorMessage);
+        Assert.Empty(Run("MATCH (p:P {id:4}) RETURN p.id"));
+    }
+
+    [Fact]
+    public void CorrelatedUnionReplacesProvisionalNamesWithoutLosingOrdinalValues()
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 2L }));
+        const string query = "UNWIND [1,2] AS k CALL { WITH k AS arg WHERE arg=2 CALL one() YIELD * RETURN * " +
+            "UNION ALL RETURN 42 AS z,99 AS filler } ";
+        var rows = Run(query + "RETURN * UNION ALL RETURN 7 AS k,7 AS arg,7 AS v");
+        Assert.Equal(new[] { "k", "arg", "v" }, rows.ColumnNames);
+        Assert.Equal(new long[] { 99, 2, 99, 7 }, rows.Select(r => r.GetInt64(2)));
+        Assert.Equal(new long[] { 99, 2, 99 }, Run(query + "RETURN v").Select(r => r.GetInt64(0)));
+        var fallbackCollision = query.Replace("AS filler", "AS k");
+        Assert.Equal(new long[] { 99, 2, 99 }, Run(fallbackCollision + "RETURN v").Select(r => r.GetInt64(0)));
+        Assert.Contains("already exists in scope", _conn.Query(fallbackCollision.Replace("[1,2]", "[1]") + "RETURN *").ErrorMessage);
+    }
+
+    [Fact]
+    public void FixedUnionColumnsCanDetermineThatEveryEmptyWildcardHasZeroWidth()
+    {
+        _db.FunctionRegistry.Register(new NoRows());
+        const string left = "CALL no_rows() YIELD * CALL no_rows() YIELD * RETURN *,1 AS x LIMIT 0 UNION ALL ";
+        var rows = Run(left + "RETURN 2 AS other");
+        Assert.Equal(new[] { "x" }, rows.ColumnNames);
+        Assert.Equal(2L, Assert.Single(rows).GetInt64(0));
+        Assert.False(_conn.Query(left + "RETURN 2 AS x,3 AS y").IsSuccess);
+    }
+
+    [Fact]
+    public void WildcardAggregationGroupsAbsentAndExplicitNullTogether()
+    {
+        _db.FunctionRegistry.Register(new SparseNullRows());
+        var rows = Run("CALL sparse_rows() YIELD * RETURN *,count(*) AS n UNION ALL RETURN 9 AS a,null AS b,1 AS n");
+        Assert.Equal(new[] { "a", "b", "n" }, rows.ColumnNames);
+        Assert.Equal(new long[] { 2, 1 }, rows.Select(r => r.GetInt64(2)));
+        Assert.All(rows, r => Assert.Null(r.GetValue(1)));
+    }
+
     [Fact]
     public void OriginalPublicConstructorsRemainCallableByCompiledClients()
     {

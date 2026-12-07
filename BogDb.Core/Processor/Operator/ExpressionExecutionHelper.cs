@@ -671,6 +671,7 @@ internal static class ExpressionExecutionHelper
         {
             if (context.CurrentScalarBindings?.GetValueOrDefault(slot) is IReadOnlyDictionary<string, object?> row)
             {
+                if (row is PositionalYieldRow pending) pending.ResolveNames();
                 if (row.TryGetValue(field.VariableName, out var value)) return value;
                 if (context.YieldColumns.TryGetValue(slot, out var columns) && columns.Contains(field.VariableName))
                     return null;

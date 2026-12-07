@@ -82,7 +82,19 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
                     context.AdvanceYieldSources[slot.VariableName] = () => BufferNext(context);
                 _discoveryRegistered = true;
             }
-            return GetNextPerOuterRow(context);
+            var hasRow = GetNextPerOuterRow(context);
+            foreach (var slot in ExportedWildcards)
+            {
+                var key = slot.VariableName;
+                if (!context.InferredUnionSlots.Contains(key)) continue;
+                var names = context.YieldColumns[key];
+                if (!names.Any(name => context.HasYieldConflict(slot, name))) continue;
+                // A later invocation may replace the fallback names. Only a collision
+                // in the final schema makes this CALL invalid.
+                ResolveInferredNames(context, key);
+                context.RegisterYieldColumns(slot, names);
+            }
+            return hasRow;
         }
         return GetNextNonCorrelated(context);
     }
@@ -202,6 +214,7 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
             // scans and earlier UNION branches must never replace that input row.
             var inner = new PlanMapper(_database).MapCallInner(PerRowPlan, outerState);
             var child = context.CreateSubqueryContext(outerState);
+            child.PerRowExports = ExportedWildcards;
             var rows = new List<ExecutionState>();
             try
             {
@@ -215,7 +228,7 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
 
             foreach (var slot in ExportedWildcards)
                 if (child.YieldColumns.TryGetValue(slot.VariableName, out var columns))
-                    context.RegisterYieldColumns(slot, columns);
+                    ExportYieldColumns(context, slot, columns, child.InferredUnionSlots.Contains(slot.VariableName), rows);
             return rows;
         }
         if (_database == null || string.IsNullOrEmpty(_innerQueryText))
@@ -223,6 +236,40 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
 
         var (queryText, imports) = BuildImportedQuery(outerState, context);
         return ExecuteQueryPipeline(queryText, imports, context);
+    }
+
+    // An empty first UNION arm borrows names from the right for this invocation.
+    // Keep its cells positional until another outer row reveals the first arm's names.
+    private void ExportYieldColumns(ExecutionContext context, DynamicYieldExpression slot, HashSet<string> names,
+        bool inferred, List<ExecutionState> rows)
+    {
+        var key = slot.VariableName;
+        if (!inferred)
+        {
+            if (context.InferredUnionSlots.Remove(key))
+                context.YieldColumns[key].Clear();
+            context.RegisterYieldColumns(slot, names);
+            return;
+        }
+
+        if (!context.YieldColumns.TryGetValue(key, out var exported))
+        {
+            context.YieldColumns[key] = exported = new(names, StringComparer.OrdinalIgnoreCase);
+            context.InferredUnionSlots.Add(key);
+        }
+        var ordinal = _outputColumnNames.ToList().IndexOf(key);
+        foreach (var row in rows)
+        {
+            var cells = row.CurrentProjectionRow!;
+            var fields = (IReadOnlyDictionary<string, object?>)cells[ordinal];
+            cells[ordinal] = new PositionalYieldRow(exported, names.Select(name => fields.GetValueOrDefault(name)).ToArray(),
+                () => ResolveInferredNames(context, key));
+        }
+    }
+
+    private void ResolveInferredNames(ExecutionContext context, string key)
+    {
+        while (context.InferredUnionSlots.Contains(key) && BufferNext(context)) { }
     }
 
     /// <summary>

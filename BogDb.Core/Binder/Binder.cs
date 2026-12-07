@@ -346,7 +346,7 @@ public class Binder
                  variableExpr.QueryRel != null ||
                  variableExpr.DataType == LogicalTypeID.NODE ||
                  variableExpr.DataType == LogicalTypeID.REL)
-                    ? item.Expression
+                    ? variableExpr.ProjectAs(item.ColumnName)
                     : new VariableExpression(item.ColumnName, item.Expression.DataType)
                     {
                         StructFields = item.Expression.StructFields,
@@ -439,6 +439,10 @@ public class Binder
                         StructFields = shape?.StructFields,
                         KnownListElement = shape?.KnownListElement
                     };
+                    if (item.Expression is VariableExpression { IsGraphEntity: true } entity &&
+                        Enumerable.Range(1, boundInner.GetNumSingleQueries() - 1).All(i =>
+                            HasAlignedEntity(sq.ReturnClause.Items, ordinal, entity, boundInner.GetSingleQuery(i).ReturnClause?.Items)))
+                        outVar = entity.ProjectAs(item.ColumnName);
                     Scope.AddExpression(item.ColumnName, item.Expression is DynamicYieldExpression slot ? slot : outVar);
                 }
             }
@@ -451,6 +455,28 @@ public class Binder
         return new BoundCallSubquery(
             boundInner, correlatedVars, correlatedVarInfos,
             outputColumnNames, callSubquery.InnerQueryText);
+    }
+
+    // Columns outside a runtime-width wildcard can be aligned from either end.
+    private static bool HasAlignedEntity(IReadOnlyList<BoundProjectionItem> first, int ordinal,
+        VariableExpression entity, IReadOnlyList<BoundProjectionItem>? branch)
+    {
+        if (branch == null) return false;
+        static bool IsWildcard(BoundProjectionItem item) => item.Expression is DynamicYieldExpression;
+        int index = ordinal;
+        if (first.Take(ordinal).Any(IsWildcard) || branch.Take(ordinal).Any(IsWildcard))
+        {
+            int suffix = first.Count - ordinal - 1;
+            index = branch.Count - suffix - 1;
+            if (first.TakeLast(suffix).Any(IsWildcard) || branch.TakeLast(suffix).Any(IsWildcard))
+                return false;
+        }
+        if (index < 0 || index >= branch.Count || branch[index].Expression is not VariableExpression other)
+            return false;
+        return entity.QueryNode != null && other.QueryNode != null &&
+            entity.QueryNode.TableNames.SequenceEqual(other.QueryNode.TableNames) ||
+            entity.QueryRel != null && other.QueryRel != null &&
+            entity.QueryRel.TableNames.SequenceEqual(other.QueryRel.TableNames);
     }
 
     /// <summary>
@@ -1038,7 +1064,7 @@ public class Binder
                         prop.ColumnDef.Name,
                         varName,
                         typeId,
-                        tableNames.Count == 1 ? tableName : null));
+                        tableNames.Count == 1 ? tableName : null) { OwnerIsRelationship = entry is RelGroupCatalogEntry });
                 }
             }
         }
@@ -1051,7 +1077,8 @@ public class Binder
         var result = new List<PropertyExpression>();
         foreach (var prop in entry.GetProperties())
         {
-            result.Add(new PropertyExpression(prop.ColumnDef.Name, varName, prop.ColumnDef.Type, entry.Name));
+            result.Add(new PropertyExpression(prop.ColumnDef.Name, varName, prop.ColumnDef.Type, entry.Name)
+                { OwnerIsRelationship = entry is RelGroupCatalogEntry });
         }
         return result;
     }

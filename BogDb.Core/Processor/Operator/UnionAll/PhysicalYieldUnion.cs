@@ -44,8 +44,13 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
             if (target.IsResolved && (minimumWidth > target.Columns.Count ||
                 ((hasRow || source.IsResolved) && source.Columns.Count != target.Columns.Count)))
                 throw new InvalidOperationException("UNION branches must return the same number of columns.");
+            var aliases = branch == 0 ? [] : target.Columns.Select((column, index) => (column, index))
+                .Where(pair => _leftItems[pair.column.Slot].Expression is VariableExpression { IsGraphEntity: true }
+                    && pair.index < source.Columns.Count && source.Columns[pair.index].Name != pair.column.Name)
+                .Select(pair => (source.Columns[pair.index].Name, pair.column.Name)).ToArray();
             while (hasRow)
             {
+                context.ProjectGraphAliases(aliases);
                 context.CurrentProjectionRow = target.Pack(source.Expand(rows.Current));
                 yield return true;
                 hasRow = rows.MoveNext();
@@ -84,6 +89,13 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
         var unresolved = _leftColumns.Where(slot => DynamicYieldExpression.IsSlot(slot) &&
             !context.YieldColumns.ContainsKey(slot)).ToArray();
         if (unresolved.Length == 0) return;
+        if (unresolved.Length > 1 && new YieldProjection(_leftColumns, context).Columns.Count == source.Columns.Count)
+        {
+            foreach (var item in _leftItems)
+                if (item.Expression is DynamicYieldExpression empty && unresolved.Contains(empty.VariableName))
+                    context.RegisterYieldColumns(empty, []);
+            return;
+        }
         if (unresolved.Length > 1)
             throw new InvalidOperationException("Cannot infer the widths of multiple empty UNION wildcards.");
         var slot = unresolved[0];
@@ -91,7 +103,11 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
         int before = new YieldProjection(_leftColumns[..index], context).Columns.Count;
         int after = new YieldProjection(_leftColumns[(index + 1)..], context).Columns.Count;
         var wildcard = (DynamicYieldExpression)_leftItems[index].Expression;
-        context.RegisterYieldColumns(wildcard, source.Columns.Skip(before)
-            .Take(source.Columns.Count - before - after).Select(column => column.Name));
+        context.InferredUnionSlots.Add(slot);
+        var names = source.Columns.Skip(before).Take(source.Columns.Count - before - after).Select(column => column.Name);
+        if (context.PerRowExports.Contains(wildcard))
+            context.YieldColumns[slot] = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        else
+            context.RegisterYieldColumns(wildcard, names);
     }
 }
