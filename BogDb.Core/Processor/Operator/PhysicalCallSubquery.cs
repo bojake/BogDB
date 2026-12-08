@@ -23,6 +23,7 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
     internal DynamicYieldExpression[] ExportedWildcards { get; init; } = [];
     private readonly Queue<ExecutionState> _buffered = new();
     private bool _discoveryRegistered;
+    private readonly Dictionary<string, PositionalYieldSchema> _fallbackSchemas = new();
     private readonly Dictionary<string, (int Width, bool HasFallback)> _invocationWidths = new();
 
     private readonly PhysicalOperator _outerChild;
@@ -269,13 +270,14 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
             context.YieldColumns[key] = exported = new(names, StringComparer.OrdinalIgnoreCase);
             context.InferredUnionSlots.Add(key);
         }
+        if (!_fallbackSchemas.TryGetValue(key, out var schema))
+            _fallbackSchemas[key] = schema = new(exported, () => ResolveInferredNames(context, key));
         var ordinal = _outputColumnNames.ToList().IndexOf(key);
         foreach (var row in rows)
         {
             var cells = row.CurrentProjectionRow!;
             var fields = (IReadOnlyDictionary<string, object?>)cells[ordinal];
-            cells[ordinal] = new PositionalYieldRow(exported, names.Select(name => fields.GetValueOrDefault(name)).ToArray(),
-                () => ResolveInferredNames(context, key));
+            cells[ordinal] = new PositionalYieldRow(schema, names.Select(name => fields.GetValueOrDefault(name)).ToArray());
         }
     }
 

@@ -2853,7 +2853,7 @@ public class BogDatabase : IDisposable
             // reuse a name even within a single explicitly committed transaction.
             long graphLimit = record is CommitWALRecord commit ? commit.GraphLogCommittedOffset : record.PriorGraphWriteLimit;
             if (graphLimit > graphPosition)
-                graphPosition = GraphLogReader.ApplyLog(path, nodeTables, relTables, graphLimit, graphPosition);
+                graphPosition = GraphLogReader.ApplyLog(path, nodeTables, relTables, graphLimit, graphPosition, catalog);
             if (record is CatalogSnapshotWALRecord snapshot)
             {
                 using var reader = new BinaryReader(new MemoryStream(snapshot.Catalog));

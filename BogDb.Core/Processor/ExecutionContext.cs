@@ -74,6 +74,25 @@ public class ExecutionContext
         slot.ConflictingNames.Contains(name) || slot.ConflictingNames.Any(peer =>
             YieldColumns.TryGetValue(peer, out var other) && other.Contains(name));
 
+    internal void BindProjectedEntity(string name, object? value)
+    {
+        switch (value)
+        {
+            case Main.NodeProperties { NodeId: { } nodeId } node:
+                (CurrentVariableIds ??= new())[name] = nodeId;
+                (CurrentVariableProperties ??= new())[name] = node;
+                break;
+            case Main.RelationshipValue rel:
+                (CurrentVariableIds ??= new())[name] = rel.Row;
+                (CurrentVariableProperties ??= new())[name] = rel;
+                break;
+            default:
+                CurrentVariableIds?.Remove(name);
+                CurrentVariableProperties?.Remove(name);
+                break;
+        }
+    }
+
     public object? CurrentNodeId { get; set; }
     public IReadOnlyDictionary<string, object?>? ParameterBindings { get; set; }
     public Dictionary<string, object?>? CurrentScalarBindings { get; set; }

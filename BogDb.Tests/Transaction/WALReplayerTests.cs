@@ -41,6 +41,29 @@ public class WALReplayerTests : IDisposable
         Assert.Equal("RR", record.ReadEntry().Name);
     }
 
+    [Theory]
+    [InlineData(@"C:\moved\db\graph-log.bin")]
+    [InlineData("/moved/db/graph-log.bin")]
+    public void GraphPageFromAnotherHostPreservesDdlBoundaryAndReplaysLocally(string recordedPath)
+    {
+        byte[] page = [1, 2, 0, 0];
+        var graph = Path.Combine(_testDir, "graph-log.bin");
+        File.WriteAllBytes(graph, new byte[page.Length]);
+        using (var wal = new WAL(_testDir, readOnly: false, inMemory: false))
+        {
+            wal.LogPageUpdateWithData(recordedPath, 0, page, (uint)page.Length);
+            wal.LogDropTableRecord(1);
+            wal.LogAndFlushCommit(new Core.Transaction.Transaction(TransactionType.WRITE, 1, 1));
+        }
+        var replay = new WALReplayer(_testDir);
+        var readOnly = replay.ReadCommittedRecordsWithoutTruncation();
+        Assert.Equal(2, Assert.Single(readOnly.OfType<DropCatalogEntryWALRecord>()).PriorGraphWriteLimit);
+        Assert.Equal(new byte[page.Length], File.ReadAllBytes(graph));
+        var writable = replay.Replay();
+        Assert.Equal(2, Assert.Single(writable.OfType<DropCatalogEntryWALRecord>()).PriorGraphWriteLimit);
+        Assert.Equal(page, File.ReadAllBytes(graph));
+    }
+
     [Fact]
     public void PageUpdateWALRecord_ReplayOvewritesTargetPage()
     {

@@ -49,6 +49,8 @@ public static class DatabaseFiles
             FileOptions.SequentialScan | FileOptions.RandomAccess;
         if ((options & ~supported) != 0)
             throw new PlatformNotSupportedException($"Unsupported macOS file options: {options & ~supported}.");
+        if ((share & ~(FileShare.ReadWrite | FileShare.Delete | FileShare.Inheritable)) != 0)
+            throw new ArgumentOutOfRangeException(nameof(share));
         ArgumentOutOfRangeException.ThrowIfNegative(bufferSize);
         if (access is < FileAccess.Read or > FileAccess.ReadWrite ||
             (access == FileAccess.Read && mode is FileMode.Create or FileMode.CreateNew or FileMode.Truncate or FileMode.Append) ||
@@ -67,9 +69,9 @@ public static class DatabaseFiles
         // Darwin supports atomic flock acquisition during open. Match the sharing
         // convention used by .NET's Unix FileStream.
         flags |= share == FileShare.None ? exclusiveLock : sharedLock;
+        if (!share.HasFlag(FileShare.Inheritable)) flags |= closeOnExec;
         if (options.HasFlag(FileOptions.WriteThrough)) flags |= 0x80; // O_SYNC
         SafeFileHandle? parent = null;
-        SafeFileHandle? handle = null;
         try
         {
             if (options.HasFlag(FileOptions.DeleteOnClose))
@@ -84,29 +86,21 @@ public static class DatabaseFiles
                 fd = directory;
                 name = Path.GetFileName(name);
             }
-            int opened = OpenAt(fd, name, flags | closeOnExec | nonBlocking | ((int)access - 1), 0x1b6); // 0666, filtered by umask
+            int opened = OpenAt(fd, name, flags | nonBlocking | ((int)access - 1), 0x1b6); // 0666, filtered by umask
             if (opened < 0) throw Error(path);
-            handle = new SafeFileHandle(opened, ownsHandle: true);
-            var managedOptions = options & (FileOptions.Asynchronous | FileOptions.RandomAccess | FileOptions.SequentialScan);
-            if (managedOptions != FileOptions.None)
-            {
-                // Darwin's /dev/fd/N duplicates this already-open regular file.
-                // Let .NET configure its I/O strategy on the duplicate.
-                var configured = File.OpenHandle($"/dev/fd/{opened}", FileMode.Open, access, share, managedOptions);
-                handle.Dispose();
-                handle = configured;
-            }
-            bool isAsync = options.HasFlag(FileOptions.Asynchronous);
-            FileStream stream = parent == null
-                ? new FileStream(handle, access, bufferSize, isAsync)
-                : new DeleteOnCloseStream(handle, access, bufferSize, isAsync, parent, name);
-            if (mode == FileMode.Append) stream.Seek(0, SeekOrigin.End);
-            return stream;
+            using var handle = new SafeFileHandle(opened, ownsHandle: true);
+            // /dev/fd duplicates the pinned file. The path-based constructor configures
+            // the managed I/O strategy and enforces the original append boundary.
+            string descriptorPath = $"/dev/fd/{opened}";
+            var streamMode = mode == FileMode.Append ? FileMode.Append : FileMode.Open;
+            var streamOptions = options & (FileOptions.Asynchronous | FileOptions.RandomAccess | FileOptions.SequentialScan);
+            return parent == null
+                ? new FileStream(descriptorPath, streamMode, access, share, bufferSize, streamOptions)
+                : new DeleteOnCloseStream(descriptorPath, streamMode, access, share, bufferSize, streamOptions, parent, name);
         }
         catch
         {
             parent?.Dispose();
-            handle?.Dispose();
             throw;
         }
     }
@@ -117,10 +111,10 @@ public static class DatabaseFiles
         private SafeFileHandle? _directory;
         private readonly string _name;
 
-        internal DeleteOnCloseStream(SafeFileHandle file, FileAccess access, int bufferSize, bool isAsync,
-            SafeFileHandle directory, string name) : base(file, access, bufferSize, isAsync)
+        internal DeleteOnCloseStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize,
+            FileOptions options, SafeFileHandle directory, string name) : base(path, mode, access, share, bufferSize, options)
         {
-            _file = file;
+            _file = SafeFileHandle;
             _directory = directory;
             _name = name;
         }

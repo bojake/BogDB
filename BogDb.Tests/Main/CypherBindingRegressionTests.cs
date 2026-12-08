@@ -713,6 +713,51 @@ public sealed class CypherBindingRegressionTests : IDisposable
     }
 
     [Fact]
+    public void ComputedLeftUnionColumnDeletesOnlyItsProjectedNodes()
+    {
+        SeedThreeNodes();
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        const string call = "CALL { MATCH (a:P {id:1}) CALL one() YIELD * " +
+            "RETURN CASE WHEN true THEN a ELSE null END AS sel,v UNION ALL " +
+            "MATCH (b:P {id:2}),(sel:P {id:3}) RETURN b AS other,42 AS dummy } ";
+        Assert.Equal(new long[] { 1, 2 }, Run(call + "RETURN sel.id").Select(row => row.GetInt64(0)));
+        Assert.Equal(2L, Assert.Single(Run(call + "DELETE sel RETURN count(*)")).GetInt64(0));
+        Assert.Equal(3L, Assert.Single(Run("MATCH (p:P) RETURN p.id")).GetInt64(0));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SortAfterLimitDoesNotExecuteUnusedWildcardSource(bool spill)
+    {
+        using var db = BogDatabase.CreateInMemory(new BogDatabaseOptions().WithBufferPoolSizeBytes(32 * 1024));
+        using var conn = new BogConnection(db);
+        db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Assert.True(conn.Query("CREATE SEQUENCE q START 1").IsSuccess);
+        var payload = spill ? new string('x', 8192) : "x";
+        var rows = conn.Query("UNWIND [1,2,3] AS k CALL { WITH k AS arg WHERE arg=3 CALL one() YIELD * RETURN * " +
+            $"UNION ALL WITH k AS z RETURN nextval('q') AS x,'{payload}' AS filler }} WITH k LIMIT 1 RETURN k ORDER BY k",
+            new BogDbQueryMetricsOptions { CaptureExecutionMetrics = true });
+        Assert.True(rows.IsSuccess, rows.ErrorMessage);
+        Assert.Equal(1L, Assert.Single(rows).GetInt64(0));
+        Assert.Equal(spill, rows.ExecutionMetrics!.SpillCount > 0);
+        Assert.Equal(1L, Assert.Single(conn.Query("RETURN currval('q')")).GetInt64(0));
+    }
+
+    [Fact]
+    public void LimitedCorrelatedStarUsesTheSameNamesAsExplicitFields()
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        const string call = "UNWIND [1,2] AS k CALL { WITH k AS arg WHERE arg=2 CALL one() YIELD * RETURN * " +
+            "UNION ALL RETURN 42 AS x,99 AS filler } ";
+        var star = Run(call + "RETURN * LIMIT 1");
+        Assert.Equal(new[] { "k", "arg", "v" }, star.ColumnNames);
+        Assert.Equal(99L, Assert.Single(star).GetInt64(2));
+        Assert.Equal(99L, Assert.Single(Run(call + "WITH * LIMIT 1 RETURN v")).GetInt64(0));
+        Assert.Contains("Unknown YIELD column", _conn.Query(call + "WITH * LIMIT 1 RETURN filler").ErrorMessage);
+    }
+
+    [Fact]
     public void SpilledSortRestoresCorrelatedUnionWildcardFields()
     {
         using var db = BogDatabase.CreateInMemory(new BogDatabaseOptions().WithBufferPoolSizeBytes(32 * 1024));

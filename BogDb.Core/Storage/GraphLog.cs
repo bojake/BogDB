@@ -160,7 +160,7 @@ internal static class GraphLogReader
         string dbPath,
         Dictionary<string, NodeTableData> nodeTables,
         Dictionary<string, RelTableData> relTables,
-        long maxOffset, long startOffset = 0)
+        long maxOffset, long startOffset = 0, Catalog.Catalog? catalog = null)
     {
         var logPath = Path.Combine(dbPath, "graph-log.bin");
         if (!DatabaseFiles.Exists(logPath)) return startOffset;
@@ -177,6 +177,9 @@ internal static class GraphLogReader
             if (!GraphLogFormat.TryReadRecord(reader, out var record))
                 break;
 
+            if (record.Type == GraphLogRecordType.RenameTable && catalog?.ContainsTable(null, record.TableName) == true &&
+                !catalog.ContainsTable(null, (string)record.Id))
+                catalog.RenameTableEntry(Transaction.Transaction.DUMMY_TRANSACTION, record.TableName, (string)record.Id);
             GraphLogFormat.Apply(record, nodeTables, relTables);
         }
         return stream.Position;

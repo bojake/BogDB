@@ -85,11 +85,13 @@ internal sealed class YieldProjection
 }
 
 /// <summary>A fallback UNION row retains its ordinal values while its exported schema is being inferred.</summary>
-internal sealed class PositionalYieldRow(HashSet<string> columns, object?[] values, Action resolveNames)
+internal sealed class PositionalYieldRow(PositionalYieldSchema schema, object?[] values)
     : IReadOnlyDictionary<string, object?>
 {
-    internal void ResolveNames() => resolveNames();
-    public IEnumerable<string> Keys => columns.Take(values.Length);
+    internal PositionalYieldSchema Schema => schema;
+    internal object?[] Cells => values;
+    internal void ResolveNames() => schema.ResolveNames();
+    public IEnumerable<string> Keys => schema.Columns.Take(values.Length);
     public IEnumerable<object?> Values => values;
     public int Count => values.Length;
     public bool ContainsKey(string key) => TryGetValue(key, out _);
@@ -113,3 +115,5 @@ internal sealed class PositionalYieldRow(HashSet<string> columns, object?[] valu
         Keys.Zip(values, KeyValuePair.Create).GetEnumerator();
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }
+
+internal sealed record PositionalYieldSchema(HashSet<string> Columns, Action ResolveNames);

@@ -8,6 +8,7 @@ namespace BogDb.Core.Processor.Operator.UnionAll;
 public sealed class PhysicalUnionAll : PhysicalOperator
 {
     private bool _leftExhausted;
+    internal string[] OutputNames { get; init; } = [];
 
     public PhysicalUnionAll(PhysicalOperator left, PhysicalOperator right, uint id)
         : base(PhysicalOperatorType.UNION_ALL_SCAN, id)
@@ -27,6 +28,10 @@ public sealed class PhysicalUnionAll : PhysicalOperator
         }
 
         // Then drain right side
-        return Children[1].GetNextTuple(context);
+        if (!Children[1].GetNextTuple(context)) return false;
+        if (context.CurrentProjectionRow is { } row)
+            for (int i = 0; i < OutputNames.Length; i++)
+                context.BindProjectedEntity(OutputNames[i], row[i]);
+        return true;
     }
 }

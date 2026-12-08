@@ -738,6 +738,38 @@ public sealed class BogDatabaseOptionsTests
     }
 
     [Fact]
+    public async Task RenameRecreateAndDropKeepsTheNewTableAcrossRecoveryCheckpoint()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var path = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            SeedRecoveryDatabase(path, 11);
+            using var child = StartProcessHost("exit-after-alter", path, "graph-data.bin.tmp", "BEGIN TRANSACTION",
+                "ALTER TABLE P RENAME TO Old", "CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))",
+                "CREATE (:P {id:22})", "DROP TABLE Old", "COMMIT");
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(path, archive);
+            SeedRecoveryDatabase(path, 33);
+            Directory.Delete(Path.Combine(archive, "graph-data.bin.tmp"));
+
+            // The final open reads the recovered writer's checkpoint.
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                using var conn = new BogConnection(db);
+                Assert.Equal(22L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+            }
+            using var replacement = BogDatabase.Open(path, new BogDatabaseOptions().WithReadOnly());
+            using var reader = new BogConnection(replacement);
+            Assert.Equal(33L, Assert.Single(reader.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task RenamedTableRecoveryUpdatesRelationshipEndpoints()
     {
         var root = Directory.CreateTempSubdirectory().FullName;
@@ -792,6 +824,73 @@ public sealed class BogDatabaseOptionsTests
     [InlineData("MS-DOS FAT32")]
     public async Task MacRemovableVolumeSupportsWritersReadersAndDirectoryReplacement(string fileSystem)
     {
+        await WithMountedVolume(fileSystem, async mount =>
+        {
+            var live = Path.Combine(mount, "live");
+            var archive = Path.Combine(mount, "archive");
+            var backup = Path.Combine(mount, "backup");
+            SeedRecoveryDatabase(live, 11);
+            SeedRecoveryDatabase(backup, 22);
+            using (var db = BogDatabase.Open(live))
+            {
+                var temporary = Path.Combine(db.StoragePath, "extension.tmp");
+                await using (var file = DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.ReadWrite,
+                    FileShare.None, 4096, FileOptions.Asynchronous | FileOptions.DeleteOnClose))
+                {
+                    Assert.True(file.IsAsync);
+                    await file.WriteAsync(new byte[] { 42 });
+                    file.Position = 0;
+                    var value = new byte[1];
+                    Assert.Equal(1, await file.ReadAsync(value));
+                    Assert.Equal(42, value[0]);
+                    Assert.True(File.Exists(Path.Combine(live, "extension.tmp")));
+                }
+                Assert.False(File.Exists(Path.Combine(live, "extension.tmp")));
+                using (DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.Read, 4096, FileOptions.WriteThrough | FileOptions.DeleteOnClose)) { }
+                Assert.False(DatabaseFiles.Exists(temporary));
+                var options = FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough;
+                await using (var file = DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, options))
+                    await file.WriteAsync(new byte[] { 17 });
+                using (var file = DatabaseFiles.Open(temporary, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.RandomAccess))
+                    Assert.Equal(17, file.ReadByte());
+                DatabaseFiles.Delete(temporary);
+                Assert.Throws<PlatformNotSupportedException>(() =>
+                    DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, FileOptions.Encrypted));
+                Assert.False(DatabaseFiles.Exists(temporary));
+                using var writer = new BogConnection(db);
+                Assert.True(writer.Query("CREATE (:P {id:12})").IsSuccess);
+                db.Checkpoint();
+                using var ro = BogDatabase.Open(live, new BogDatabaseOptions().WithReadOnly());
+                using var reader = new BogConnection(ro);
+                Assert.Equal(new long[] { 11, 12 }, reader.Query("MATCH (p:P) RETURN p.id ORDER BY p.id").Select(r => r.GetInt64(0)));
+                db.Catalog.CreateTableEntry(Core.Transaction.Transaction.DUMMY_TRANSACTION, new MoveDuringSerialization(() =>
+                {
+                    Directory.Move(live, archive);
+                    Directory.Move(backup, live);
+                }));
+                try
+                {
+                    db.Checkpoint();
+                    Assert.Contains("moved or replaced", writer.Query("CREATE (:P {id:99})").ErrorMessage);
+                }
+                finally
+                {
+                    if (Directory.Exists(archive))
+                    {
+                        Directory.Move(live, backup);
+                        Directory.Move(archive, live);
+                    }
+                }
+            }
+            using var replacement = BogDatabase.Open(backup, new BogDatabaseOptions().WithReadOnly());
+            using var conn = new BogConnection(replacement);
+            Assert.Equal(22L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+        });
+    }
+
+    private static async Task WithMountedVolume(string fileSystem, Func<string, Task> verify)
+    {
         if (!OperatingSystem.IsMacOS()) return;
         var root = Directory.CreateTempSubdirectory().FullName;
         var image = Path.Combine(root, "volume.dmg");
@@ -811,66 +910,7 @@ public sealed class BogDatabaseOptionsTests
             await RunDiskTool("attach", "-nobrowse", "-mountpoint", mount, image);
             try
             {
-                var live = Path.Combine(mount, "live");
-                var archive = Path.Combine(mount, "archive");
-                var backup = Path.Combine(mount, "backup");
-                SeedRecoveryDatabase(live, 11);
-                SeedRecoveryDatabase(backup, 22);
-                using (var db = BogDatabase.Open(live))
-                {
-                    var temporary = Path.Combine(db.StoragePath, "extension.tmp");
-                    await using (var file = DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.ReadWrite,
-                        FileShare.None, 4096, FileOptions.Asynchronous | FileOptions.DeleteOnClose))
-                    {
-                        Assert.True(file.IsAsync);
-                        await file.WriteAsync(new byte[] { 42 });
-                        file.Position = 0;
-                        var value = new byte[1];
-                        Assert.Equal(1, await file.ReadAsync(value));
-                        Assert.Equal(42, value[0]);
-                        Assert.True(File.Exists(Path.Combine(live, "extension.tmp")));
-                    }
-                    Assert.False(File.Exists(Path.Combine(live, "extension.tmp")));
-                    using (DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write,
-                        FileShare.Read, 4096, FileOptions.WriteThrough | FileOptions.DeleteOnClose)) { }
-                    Assert.False(DatabaseFiles.Exists(temporary));
-                    var options = FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough;
-                    await using (var file = DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, options))
-                        await file.WriteAsync(new byte[] { 17 });
-                    using (var file = DatabaseFiles.Open(temporary, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.RandomAccess))
-                        Assert.Equal(17, file.ReadByte());
-                    DatabaseFiles.Delete(temporary);
-                    Assert.Throws<PlatformNotSupportedException>(() =>
-                        DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, FileOptions.Encrypted));
-                    Assert.False(DatabaseFiles.Exists(temporary));
-                    using var writer = new BogConnection(db);
-                    Assert.True(writer.Query("CREATE (:P {id:12})").IsSuccess);
-                    db.Checkpoint();
-                    using var ro = BogDatabase.Open(live, new BogDatabaseOptions().WithReadOnly());
-                    using var reader = new BogConnection(ro);
-                    Assert.Equal(new long[] { 11, 12 }, reader.Query("MATCH (p:P) RETURN p.id ORDER BY p.id").Select(r => r.GetInt64(0)));
-                    db.Catalog.CreateTableEntry(Core.Transaction.Transaction.DUMMY_TRANSACTION, new MoveDuringSerialization(() =>
-                    {
-                        Directory.Move(live, archive);
-                        Directory.Move(backup, live);
-                    }));
-                    try
-                    {
-                        db.Checkpoint();
-                        Assert.Contains("moved or replaced", writer.Query("CREATE (:P {id:99})").ErrorMessage);
-                    }
-                    finally
-                    {
-                        if (Directory.Exists(archive))
-                        {
-                            Directory.Move(live, backup);
-                            Directory.Move(archive, live);
-                        }
-                    }
-                }
-                using var replacement = BogDatabase.Open(backup, new BogDatabaseOptions().WithReadOnly());
-                using var conn = new BogConnection(replacement);
-                Assert.Equal(22L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+                await verify(mount);
             }
             finally { await RunDiskTool("detach", mount); }
         }
@@ -880,6 +920,67 @@ public sealed class BogDatabaseOptionsTests
             if (!Directory.EnumerateFileSystemEntries(mount).Any()) Directory.Delete(root, true);
         }
     }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int GetDescriptorFlags(Microsoft.Win32.SafeHandles.SafeFileHandle fd, int command);
+
+    private static Task CheckFileOnMountedVolume(string fileSystem, Action<string, FileOptions> verify) =>
+        WithMountedVolume(fileSystem, mount =>
+        {
+            var live = Path.Combine(mount, "live");
+            using var db = BogDatabase.Open(live);
+            var path = Path.Combine(db.StoragePath, "mode-test");
+            foreach (var options in new[] { FileOptions.None, FileOptions.Asynchronous | FileOptions.WriteThrough })
+            {
+                File.WriteAllText(Path.Combine(live, "mode-test"), "abcdef");
+                verify(path, options);
+            }
+            return Task.CompletedTask;
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task MacRemovableVolumeRejectsInvalidSharingBeforeTruncation(string fileSystem) =>
+        CheckFileOnMountedVolume(fileSystem, (path, options) =>
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                DatabaseFiles.Open(path, FileMode.Create, FileAccess.Write, (FileShare)1024, 4096, options));
+            using var reader = new StreamReader(DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+            Assert.Equal("abcdef", reader.ReadToEnd());
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task MacRemovableVolumeEnforcesOriginalAppendBoundary(string fileSystem) =>
+        CheckFileOnMountedVolume(fileSystem, (path, options) =>
+        {
+            using (var file = DatabaseFiles.Open(path, FileMode.Append, FileAccess.Write, FileShare.None, 4096, options))
+            {
+                Assert.Equal(6, file.Position);
+                Assert.Throws<IOException>(() => file.Position = 0);
+                Assert.Throws<IOException>(() => file.Seek(-1, SeekOrigin.Current));
+                Assert.Throws<IOException>(() => file.SetLength(1));
+                Assert.Equal(6, file.Position);
+                file.WriteByte((byte)'g');
+            }
+            using var reader = new StreamReader(DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+            Assert.Equal("abcdefg", reader.ReadToEnd());
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task MacRemovableVolumeHonorsHandleInheritance(string fileSystem) =>
+        CheckFileOnMountedVolume(fileSystem, (path, options) =>
+        {
+            foreach (var share in new[] { FileShare.Read, FileShare.Read | FileShare.Inheritable })
+            {
+                using var file = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, share, 4096, options);
+                Assert.Equal(share.HasFlag(FileShare.Inheritable) ? 0 : 1, GetDescriptorFlags(file.SafeFileHandle, 1)); // F_GETFD
+            }
+        });
 
     private static Process StartProcessHost(params string[] args)
     {

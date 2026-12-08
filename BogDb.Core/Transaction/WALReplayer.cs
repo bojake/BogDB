@@ -181,7 +181,7 @@ public sealed class WALReplayer
                 record.EndOffset = fs.Position;
                 if (record is PageUpdateWALRecord pageUpdate)
                 {
-                    if (Path.GetFileName(pageUpdate.FilePath) == "graph-log.bin")
+                    if (GetWalFileName(pageUpdate.FilePath) == "graph-log.bin")
                         lastGraphPage = pageUpdate;
                     if (applyPhysicalPageUpdates)
                     {
@@ -214,11 +214,15 @@ public sealed class WALReplayer
         return records;
     }
 
+    // WAL paths use the separators of the machine that wrote the page image.
+    private static string GetWalFileName(string path) =>
+        path[(Math.Max(path.LastIndexOf('/'), path.LastIndexOf('\\')) + 1)..];
+
     private void ApplyPhysicalPageUpdate(PageUpdateWALRecord record)
     {
         // Replay a physical page update immediately — overwrite the page image on disk.
         // Doing this during Replay() ensures no file locks conflict with BufferManager.
-        var fileName = Path.GetFileName(record.FilePath);
+        var fileName = GetWalFileName(record.FilePath);
         var activePath = Path.Combine(_dbPath, fileName);
 
         if (!DatabaseFiles.Exists(activePath)) return;
