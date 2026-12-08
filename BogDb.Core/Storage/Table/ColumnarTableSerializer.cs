@@ -23,10 +23,25 @@ internal static class ColumnarTableSerializer
 
     // Optional trailer on v2 snapshots. Old snapshots start replay at byte zero.
     private const int ReplayPositionMagic = 0x504C4742;
+    private const int SnapshotIdMagic = 0x44494742;
     internal readonly record struct ReplayPosition(Guid Generation, long Offset)
     {
+        internal long WalOffset { get; init; }
+        internal byte[]? Catalog { get; init; }
+        internal Guid SnapshotId { get; init; }
         public long StartIn(string dbPath)
             => Offset > 0 && Transaction.WAL.ReadGeneration(dbPath) == Generation ? Offset : 0;
+    }
+
+    internal static Guid CurrentSnapshotId(string path)
+    {
+        if (!DatabaseFiles.Exists(path)) return Guid.Empty;
+        using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (stream.Length < 20) return Guid.Empty;
+        stream.Seek(-20, SeekOrigin.End);
+        using var reader = new BinaryReader(stream);
+        var id = new Guid(reader.ReadBytes(16));
+        return reader.ReadInt32() == SnapshotIdMagic ? id : Guid.Empty;
     }
 
     public static void WriteSnapshot(
@@ -35,7 +50,7 @@ internal static class ColumnarTableSerializer
         Dictionary<string, RelTableData> relTables,
         ReplayPosition replayPosition = default)
     {
-        using var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+        using var stream = DatabaseFiles.Open(outputPath, FileMode.Create, FileAccess.Write, FileShare.Read);
         using var writer = new BinaryWriter(stream);
 
         writer.Write(Magic);
@@ -43,11 +58,19 @@ internal static class ColumnarTableSerializer
 
         WriteNodeSection(writer, nodeTables);
         WriteRelSection(writer, relTables);
-        if (replayPosition.Offset > 0)
+        if (replayPosition.Offset > 0 || replayPosition.Catalog != null)
         {
             writer.Write(ReplayPositionMagic);
             writer.Write(replayPosition.Generation.ToByteArray());
             writer.Write(replayPosition.Offset);
+            if (replayPosition.Catalog is { } catalog)
+            {
+                writer.Write(replayPosition.WalOffset);
+                writer.Write(catalog.Length);
+                writer.Write(catalog);
+                writer.Write(replayPosition.SnapshotId.ToByteArray());
+                writer.Write(SnapshotIdMagic);
+            }
         }
         writer.Flush();
         stream.Flush(flushToDisk: true);
@@ -66,7 +89,7 @@ internal static class ColumnarTableSerializer
         out ReplayPosition replayPosition)
     {
         replayPosition = default;
-        if (!File.Exists(inputPath))
+        if (!DatabaseFiles.Exists(inputPath))
             return false;
 
         nodeTables.Clear();
@@ -166,7 +189,7 @@ internal static class ColumnarTableSerializer
         replayPosition = default;
         try
         {
-            using var stream = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var stream = DatabaseFiles.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             using var reader = new BinaryReader(stream);
 
             if (stream.Length < sizeof(int) * 2)
@@ -264,7 +287,23 @@ internal static class ColumnarTableSerializer
             }
 
             if (stream.Position < stream.Length && reader.ReadInt32() == ReplayPositionMagic)
+            {
                 replayPosition = new ReplayPosition(new Guid(reader.ReadBytes(16)), reader.ReadInt64());
+                if (stream.Position < stream.Length)
+                {
+                    long walOffset = reader.ReadInt64();
+                    int length = reader.ReadInt32();
+                    if (length < 0 || length != stream.Length - stream.Position - 20)
+                        throw new InvalidDataException("Invalid checkpoint catalog length.");
+                    replayPosition = replayPosition with
+                    {
+                        WalOffset = walOffset,
+                        Catalog = reader.ReadBytes(length),
+                        SnapshotId = new Guid(reader.ReadBytes(16))
+                    };
+                    if (reader.ReadInt32() != SnapshotIdMagic) throw new InvalidDataException("Invalid checkpoint footer.");
+                }
+            }
             return true;
         }
         catch
@@ -282,7 +321,7 @@ internal static class ColumnarTableSerializer
     {
         try
         {
-            using var stream = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var stream = DatabaseFiles.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             using var reader = new BinaryReader(stream);
 
             var nodeTableCount = reader.ReadInt32();

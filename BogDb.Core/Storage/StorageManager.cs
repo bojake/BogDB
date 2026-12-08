@@ -19,9 +19,9 @@ namespace BogDb.Core.Storage
         {
             _inMemory = string.Equals(databasePath, ":memory:", StringComparison.OrdinalIgnoreCase);
             _readOnly = readOnly;
-            if (!_inMemory)
+            if (!_inMemory && !_readOnly)
             {
-                System.IO.Directory.CreateDirectory(databasePath);
+                DatabaseFiles.CreateDirectory(databasePath);
             }
 
             // Acquire the database write lock BEFORE opening any storage files.
@@ -61,8 +61,8 @@ namespace BogDb.Core.Storage
         {
             if (_inMemory) return 0;
             var graphLogPath = System.IO.Path.Combine(_databasePath, "graph-log.bin");
-            if (!System.IO.File.Exists(graphLogPath)) return 0;
-            return new System.IO.FileInfo(graphLogPath).Length;
+            if (!DatabaseFiles.Exists(graphLogPath)) return 0;
+            return DatabaseFiles.Length(graphLogPath);
         }
 
         public void WritePage(long pageId, ReadOnlySpan<byte> data)

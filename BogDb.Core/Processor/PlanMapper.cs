@@ -468,7 +468,7 @@ public sealed class PlanMapper
         var left = MapOperator(logicalOperator.GetChild(0));
         var right = MapOperator(logicalOperator.GetChild(1));
         return new OptionalJoin(left, right, logicalOperator.SharedVariables, GetNextOperatorID())
-            { NullableVariables = logicalOperator.NullableVariables };
+            { NullableVariables = logicalOperator.NullableVariables.ToHashSet(StringComparer.Ordinal) };
     }
 
     private PhysicalOperator MapLogicalHashJoinToPhysical(LogicalValueJoin logicalOperator)

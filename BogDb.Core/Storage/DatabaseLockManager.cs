@@ -68,6 +68,8 @@ namespace BogDb.Core.Storage
         [DllImport("libc")]
         private static extern int dirfd(DirectoryStream directory);
         [DllImport("libc", SetLastError = true)]
+        private static extern int openat(int directory, string name, int flags);
+        [DllImport("libc", SetLastError = true)]
         private static extern int renameat(int fromDirectory, string from, int toDirectory, string to);
 
         /// <summary>Whether this instance currently holds the write lock.</summary>
@@ -128,8 +130,9 @@ namespace BogDb.Core.Storage
                 if (!OperatingSystem.IsWindows())
                 {
                     PinUnixDirectory();
-                    if (FStat(_lockStream.SafeFileHandle.DangerousGetHandle(), out _lockIdentity) != 0 ||
-                        Stat(Path.Combine(StoragePath, LockFileName), out var found) != 0 || !_lockIdentity.SameFile(found))
+                    using var pinnedLock = new SafeFileHandle((IntPtr)openat(dirfd(_directory!), LockFileName, 0), true);
+                    if (pinnedLock.IsInvalid || FStat(_lockStream.SafeFileHandle.DangerousGetHandle(), out _lockIdentity) != 0 ||
+                        FStat(pinnedLock.DangerousGetHandle(), out var found) != 0 || !_lockIdentity.SameFile(found))
                         throw new IOException("Cannot address the directory containing the database lock.");
                 }
                 EnsureDirectoryOwnership();
@@ -180,14 +183,17 @@ namespace BogDb.Core.Storage
                 ? FormattableString.Invariant($"/.vol/{_directoryIdentity.Device}/{_directoryIdentity.Inode}")
                 : OperatingSystem.IsLinux() ? $"/proc/self/fd/{fd}" : $"/dev/fd/{fd}";
             if (Stat(StoragePath, out var pinned) != 0 || !_directoryIdentity.SameFile(pinned))
-                throw new IOException("Cannot address the pinned database directory.");
+            {
+                if (!OperatingSystem.IsMacOS()) throw new IOException("Cannot address the pinned database directory.");
+                StoragePath = $"/dev/fd/{fd}";
+            }
         }
 
         private void WriteLockInfo()
         {
             try
             {
-                File.WriteAllText(Path.Combine(StoragePath, LockInfoFileName),
+                DatabaseFiles.WriteAllText(Path.Combine(StoragePath, LockInfoFileName),
                     Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "\n" +
                     DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture) + "\n");
             }
@@ -292,8 +298,8 @@ namespace BogDb.Core.Storage
         {
             try
             {
-                if (File.Exists(path))
-                    File.Delete(path);
+                if (DatabaseFiles.Exists(path))
+                    DatabaseFiles.Delete(path);
             }
             catch
             {

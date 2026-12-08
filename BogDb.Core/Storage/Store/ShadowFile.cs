@@ -99,9 +99,9 @@ namespace BogDb.Core.Storage.Store
         public void Reset()
         {
             Clear();
-            if (System.IO.File.Exists(_shadowFilePath))
+            if (DatabaseFiles.Exists(_shadowFilePath))
             {
-                System.IO.File.Delete(_shadowFilePath);
+                DatabaseFiles.Delete(_shadowFilePath);
             }
         }
     }

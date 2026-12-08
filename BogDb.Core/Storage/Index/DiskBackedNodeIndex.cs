@@ -43,7 +43,7 @@ public sealed class DiskBackedNodeIndex : INodeIndex, IDisposable
     {
         _filePath = filePath;
 
-        if (File.Exists(filePath))
+        if (DatabaseFiles.Exists(filePath))
             LoadFromDisk();
     }
 
@@ -96,9 +96,9 @@ public sealed class DiskBackedNodeIndex : INodeIndex, IDisposable
 
         var dir = Path.GetDirectoryName(_filePath);
         if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-            Directory.CreateDirectory(dir);
+            DatabaseFiles.CreateDirectory(dir);
 
-        using var fs = new FileStream(_filePath, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var fs = DatabaseFiles.Open(_filePath, FileMode.Create, FileAccess.Write, FileShare.None);
         using var writer = new BinaryWriter(fs, Encoding.UTF8);
 
         writer.Write(MAGIC);
@@ -123,7 +123,7 @@ public sealed class DiskBackedNodeIndex : INodeIndex, IDisposable
     /// </summary>
     private void LoadFromDisk()
     {
-        using var fs = new FileStream(_filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var fs = DatabaseFiles.Open(_filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var reader = new BinaryReader(fs, Encoding.UTF8);
 
         var magic = reader.ReadUInt32();

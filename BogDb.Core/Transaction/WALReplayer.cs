@@ -1,3 +1,4 @@
+using BogDb.Core.Storage;
 //------------------------------------------------------------------------------
 // WALReplayer.cs — Logical WAL Replay (C++ parity: wal_replayer.cpp)
 //
@@ -38,11 +39,10 @@ public sealed class WALReplayer
     public List<WALRecordBase> Replay()
     {
         var replayed = new List<WALRecordBase>();
-        if (!File.Exists(_walPath))
+        if (!DatabaseFiles.Exists(_walPath))
             return replayed;
 
-        var fileInfo = new FileInfo(_walPath);
-        if (fileInfo.Length == 0)
+        if (DatabaseFiles.Length(_walPath) == 0)
             return replayed;
 
         // Step 1: Dry-run to find last valid transaction boundary
@@ -79,11 +79,10 @@ public sealed class WALReplayer
     /// </summary>
     public List<WALRecordBase> ReadCommittedRecordsWithoutTruncation()
     {
-        if (!File.Exists(_walPath))
+        if (!DatabaseFiles.Exists(_walPath))
             return new List<WALRecordBase>();
 
-        var fileInfo = new FileInfo(_walPath);
-        if (fileInfo.Length == 0)
+        if (DatabaseFiles.Length(_walPath) == 0)
             return new List<WALRecordBase>();
 
         var info = DryReplay();
@@ -105,7 +104,7 @@ public sealed class WALReplayer
 
         try
         {
-            using var fs = new FileStream(_walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = DatabaseFiles.Open(_walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using var reader = new BinaryReader(fs);
 
             // Skip header
@@ -162,7 +161,7 @@ public sealed class WALReplayer
 
         try
         {
-            using var fs = new FileStream(_walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = DatabaseFiles.Open(_walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using var reader = new BinaryReader(fs);
 
             // Skip header
@@ -178,6 +177,7 @@ public sealed class WALReplayer
             while (fs.Position < upToOffset && fs.Position < fs.Length)
             {
                 var record = WALRecordBase.Deserialize(reader);
+                record.EndOffset = fs.Position;
                 if (record is PageUpdateWALRecord pageUpdate)
                 {
                     if (applyPhysicalPageUpdates)
@@ -210,9 +210,9 @@ public sealed class WALReplayer
         var fileName = Path.GetFileName(record.FilePath);
         var activePath = Path.Combine(_dbPath, fileName);
 
-        if (!File.Exists(activePath)) return;
+        if (!DatabaseFiles.Exists(activePath)) return;
 
-        using var fs = new FileStream(activePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        using var fs = DatabaseFiles.Open(activePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
         fs.Seek((long)record.PageIdx * record.PageData.Length, SeekOrigin.Begin);
         fs.Write(record.PageData, 0, record.PageData.Length);
     }
@@ -512,7 +512,7 @@ public sealed class WALReplayer
     {
         try
         {
-            using var fs = new FileStream(_walPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+            using var fs = DatabaseFiles.Open(_walPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
             fs.SetLength(offset);
         }
         catch (IOException)

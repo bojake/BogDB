@@ -102,11 +102,12 @@ public class GraphLogRecordTypeTests
     {
         foreach (var type in Enum.GetValues<GraphLogRecordType>())
         {
-            var props = new Dictionary<string, object> { ["p"] = 42L };
+            var props = new Dictionary<string, object> { ["p"] = 42L, ["name"] = "renamed" };
+            object id = type >= GraphLogRecordType.RenameTable ? "field" : 1L;
 
             using var ms = new MemoryStream();
             using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
-                GraphLogFormat.WriteRecord(w, type, "T", 1L, 2L, props, edgeOrdinal: 1);
+                GraphLogFormat.WriteRecord(w, type, "T", id, 2L, props, edgeOrdinal: 1);
 
             ms.Position = 0;
             using var r = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
@@ -114,7 +115,7 @@ public class GraphLogRecordTypeTests
 
             Assert.Equal(type, record.Type);
             Assert.Equal("T", record.TableName);
-            Assert.Equal(1L, Convert.ToInt64(record.Id));
+            Assert.Equal(id, record.Id);
             Assert.Equal(ms.Length, ms.Position);   // consumed exactly its own bytes — no desync
 
             if (GraphLogFormat.HasSecondId(type))

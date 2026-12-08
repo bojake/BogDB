@@ -6,6 +6,7 @@ namespace BogDb.Core.Processor.Operator.UnionAll;
 internal sealed class PhysicalYieldUnion : PhysicalOperator
 {
     private readonly IReadOnlyList<BoundProjectionItem> _leftItems;
+    private readonly IReadOnlyList<BoundProjectionItem> _rightItems;
     private readonly string[] _leftColumns;
     private readonly string[] _rightColumns;
     private IEnumerator<bool>? _rows;
@@ -16,6 +17,7 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
         Children.Add(left);
         Children.Add(right);
         _leftItems = leftItems;
+        _rightItems = rightItems;
         _leftColumns = leftItems.Select(item => item.ColumnName).ToArray();
         _rightColumns = rightItems.Select(item => item.ColumnName).ToArray();
     }
@@ -44,14 +46,33 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
             if (target.IsResolved && (minimumWidth > target.Columns.Count ||
                 ((hasRow || source.IsResolved) && source.Columns.Count != target.Columns.Count)))
                 throw new InvalidOperationException("UNION branches must return the same number of columns.");
-            var aliases = branch == 0 ? [] : target.Columns.Select((column, index) => (column, index))
+            var graphColumns = branch == 0 ? [] : target.Columns.Select((column, index) => (column, index))
                 .Where(pair => _leftItems[pair.column.Slot].Expression is VariableExpression { IsGraphEntity: true }
-                    && pair.index < source.Columns.Count && source.Columns[pair.index].Name != pair.column.Name)
-                .Select(pair => (source.Columns[pair.index].Name, pair.column.Name)).ToArray();
+                    && pair.index < source.Columns.Count).ToArray();
+            var aliases = new List<(string Source, string Target)>();
+            var scalars = new List<string>();
             while (hasRow)
             {
+                var values = source.Expand(rows.Current);
+                aliases.Clear();
+                scalars.Clear();
+                foreach (var (column, index) in graphColumns)
+                {
+                    var input = source.Columns[index];
+                    if (!input.FromWildcard && (_rightItems[input.Slot].Expression is VariableExpression { IsGraphEntity: true } ||
+                        values[index] is Main.NodeProperties or Main.RelationshipValue))
+                    {
+                        if (input.Name != column.Name) aliases.Add((input.Name, column.Name));
+                    }
+                    else scalars.Add(column.Name);
+                }
                 context.ProjectGraphAliases(aliases);
-                context.CurrentProjectionRow = target.Pack(source.Expand(rows.Current));
+                foreach (var name in scalars)
+                {
+                    context.CurrentVariableIds?.Remove(name);
+                    context.CurrentVariableProperties?.Remove(name);
+                }
+                context.CurrentProjectionRow = target.Pack(values);
                 yield return true;
                 hasRow = rows.MoveNext();
             }

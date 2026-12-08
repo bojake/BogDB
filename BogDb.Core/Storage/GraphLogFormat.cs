@@ -32,6 +32,10 @@ internal enum GraphLogRecordType : byte
     // The ordinal selects a live row among parallel edges in insertion order.
     RelReplaceAt = 6,
     RelDeleteAt = 7,
+    RenameTable = 8,
+    AddProperty = 9,
+    DropProperty = 10,
+    RenameProperty = 11,
 }
 
 /// <summary>A decoded graph-log record.</summary>
@@ -69,7 +73,8 @@ internal static class GraphLogFormat
 
     /// <summary>Record types that write a property map at the end of the record.</summary>
     public static bool HasProperties(GraphLogRecordType type) =>
-        type is GraphLogRecordType.NodeUpsert or GraphLogRecordType.RelUpsert or GraphLogRecordType.RelInsert or GraphLogRecordType.RelReplaceAt;
+        type is GraphLogRecordType.NodeUpsert or GraphLogRecordType.RelUpsert or GraphLogRecordType.RelInsert or GraphLogRecordType.RelReplaceAt
+            or GraphLogRecordType.AddProperty or GraphLogRecordType.RenameProperty;
 
     /// <summary>Writes one record. The caller owns flushing and page logging.</summary>
     public static void WriteRecord(
@@ -164,6 +169,37 @@ internal static class GraphLogFormat
     {
         switch (record.Type)
         {
+            case GraphLogRecordType.RenameTable:
+                if (nodeTables.Remove(record.TableName, out var renamedNode))
+                    nodeTables[(string)record.Id] = renamedNode;
+                if (relTables.Remove(record.TableName, out var renamedRel))
+                    relTables[(string)record.Id] = renamedRel;
+                break;
+            case GraphLogRecordType.AddProperty:
+            case GraphLogRecordType.DropProperty:
+            case GraphLogRecordType.RenameProperty:
+                var property = (string)record.Id;
+                nodeTables.TryGetValue(record.TableName, out var node);
+                relTables.TryGetValue(record.TableName, out var rel);
+                if (record.Type == GraphLogRecordType.AddProperty)
+                {
+                    var value = record.Properties.GetValueOrDefault("default");
+                    node?.AddProperty(property, value);
+                    rel?.AddProperty(property, value);
+                }
+                else if (record.Type == GraphLogRecordType.DropProperty)
+                {
+                    node?.DropProperty(property);
+                    rel?.DropProperty(property);
+                }
+                else
+                {
+                    var name = (string)record.Properties["name"];
+                    if (node?.Columns.ContainsKey(property) == true) node.RenameProperty(property, name);
+                    if (rel?.Columns.ContainsKey(property) == true) rel.RenameProperty(property, name);
+                }
+                break;
+
             case GraphLogRecordType.NodeUpsert:
                 GetOrAdd(nodeTables, record.TableName).Upsert(record.Id, record.Properties);
                 break;

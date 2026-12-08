@@ -1,3 +1,4 @@
+using BogDb.Core.Storage;
 //------------------------------------------------------------------------------
 // WAL.cs — Write-Ahead Log (logical WAL, C++ parity)
 //
@@ -38,7 +39,7 @@ public sealed class WAL : IDisposable
 
         if (!readOnly && !inMemory)
         {
-            _walStream = new FileStream(_walPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+            _walStream = DatabaseFiles.Open(_walPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
             _walStream.Seek(0, SeekOrigin.End);
             _writer = new BinaryWriter(_walStream);
         }
@@ -50,13 +51,13 @@ public sealed class WAL : IDisposable
     internal static Guid? ReadGeneration(string dbPath)
     {
         var path = Path.Combine(dbPath, "data.wal");
-        if (!File.Exists(path))
+        if (!DatabaseFiles.Exists(path))
             return null;
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         if (stream.Length < 17)
             return null;
-        using var reader = new BinaryReader(stream);
-        return WALFileHeader.Deserialize(reader).DatabaseId;
+        Span<byte> id = stackalloc byte[16];
+        return stream.ReadAtLeast(id, id.Length, throwOnEndOfStream: false) == id.Length ? new Guid(id) : null;
     }
 
     // ── Header ───────────────────────────────────────────────────────────────
@@ -130,6 +131,8 @@ public sealed class WAL : IDisposable
             IsInternal = false,
         });
     }
+
+    internal void LogCatalogSnapshot(byte[] catalog) => LogRecord(new CatalogSnapshotWALRecord(catalog));
 
     public void LogDropTableRecord(uint tableID)
     {

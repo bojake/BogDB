@@ -1,3 +1,4 @@
+using BogDb.Core.Storage;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -400,8 +401,8 @@ namespace BogDb.Extensions.Vector
                 fresh.Add((definition, graph, database.EnumerateNodeRows(definition.TableName).Count()));
             }
 
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+            DatabaseFiles.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var stream = DatabaseFiles.Open(path, FileMode.Create, FileAccess.Write, FileShare.None);
             using var writer = new BinaryWriter(stream);
             writer.Write(GraphFileVersion);
             writer.Write(fresh.Count);
@@ -422,10 +423,10 @@ namespace BogDb.Extensions.Vector
         public void LoadGraphs(BogDatabase database)
         {
             var path = GetGraphDataPath(database);
-            if (path == null || !File.Exists(path))
+            if (path == null || !DatabaseFiles.Exists(path))
                 return;
 
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             using var reader = new BinaryReader(stream);
             if (stream.Length == 0 || reader.ReadInt32() != GraphFileVersion)
                 return;
@@ -513,21 +514,21 @@ namespace BogDb.Extensions.Vector
             if (path == null)
                 return;
 
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            DatabaseFiles.CreateDirectory(Path.GetDirectoryName(path)!);
             var json = JsonSerializer.Serialize(
                 _definitions.Values.OrderBy(definition => definition.TableName, StringComparer.OrdinalIgnoreCase)
                     .ThenBy(definition => definition.IndexName, StringComparer.OrdinalIgnoreCase)
                     .ToList());
-            File.WriteAllText(path, json);
+            DatabaseFiles.WriteAllText(path, json);
         }
 
         public void Load(BogDatabase database)
         {
             var path = GetMetadataPath(database);
-            if (path == null || !File.Exists(path))
+            if (path == null || !DatabaseFiles.Exists(path))
                 return;
 
-            var json = File.ReadAllText(path);
+            var json = DatabaseFiles.ReadAllText(path);
             var definitions = JsonSerializer.Deserialize<List<VectorIndexDefinition>>(json);
             if (definitions == null)
                 return;

@@ -313,10 +313,16 @@ public sealed class PhysicalDeleteNode : PhysicalOperator
             object? nodeId = null;
             context.CurrentVariableIds?.TryGetValue(varName, out nodeId);
             if (nodeId == null)
+            {
+                if (context.CurrentScalarBindings?.GetValueOrDefault(varName) != null)
+                    throw new InvalidOperationException($"DELETE requires a graph entity for '{varName}'.");
                 continue;
+            }
 
+            var owner = Main.NodeProperties.Owner(context, varName);
             foreach (var (tableName, table) in _database.NodeTables)
             {
+                if (owner != null && !string.Equals(tableName, owner, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!table.TryGetProperties(context.Transaction, nodeId, out _))
                     continue;
 
@@ -374,7 +380,11 @@ public sealed class PhysicalDeleteRel : PhysicalOperator
             }
 
             if (edgeKey is not Main.EdgeKey key)
+            {
+                if (context.CurrentScalarBindings?.GetValueOrDefault(varName) != null)
+                    throw new InvalidOperationException($"DELETE requires a graph entity for '{varName}'.");
                 continue;
+            }
 
             foreach (var table in _database.RelTables.Values)
             {

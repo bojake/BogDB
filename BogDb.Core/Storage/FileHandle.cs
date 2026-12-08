@@ -63,7 +63,7 @@ public sealed class FileHandle : IDisposable
         if (!IsInMemoryMode())
         {
             // Open existing file or throw
-            _fileStream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+            _fileStream = DatabaseFiles.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
             
             // If file is empty, let's just initialize it with minimum length so mmap doesn't fail
             if (_fileStream.Length == 0)
@@ -134,7 +134,7 @@ public sealed class FileHandle : IDisposable
         long newByteLength = (long)(NumPages * GetPageSize());
 
         // Reopen the stream cleanly and resize
-        _fileStream = new FileStream(_filePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+        _fileStream = DatabaseFiles.Open(_filePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         _fileStream.SetLength(newByteLength);
         _mappedCapacityPages = NumPages;
 

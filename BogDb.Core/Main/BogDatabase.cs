@@ -1769,7 +1769,7 @@ public class BogDatabase : IDisposable
     public bool IsReadOnly { get; }
     public string DatabasePath { get; }
 
-    /// <summary>Directory for database-owned files, bound to this open database for its lifetime.</summary>
+    /// <summary>Directory for database-owned files. Use <see cref="DatabaseFiles"/> with this path for directory-relative I/O on all supported filesystems.</summary>
     public string StoragePath { get; }
     /// <summary>Registry of table functions registered by loaded extensions.</summary>
     public Extension.FunctionRegistry FunctionRegistry { get; }
@@ -2408,6 +2408,8 @@ public class BogDatabase : IDisposable
             NodeTables[tableName].AddProperty(propertyName, defaultValue);
         else if (entry is BogDb.Core.Catalog.RelGroupCatalogEntry)
             RelTables[tableName].AddProperty(propertyName, defaultValue);
+        GraphLog.AppendSchemaChange(GraphLogRecordType.AddProperty, tableName, propertyName,
+            defaultValue == null ? null : new() { ["default"] = defaultValue });
     }
 
     internal void AlterTableDropProperty(Transaction.Transaction transaction, string tableName, string propertyName)
@@ -2432,6 +2434,7 @@ public class BogDatabase : IDisposable
             NodeTables[tableName].DropProperty(propertyName);
         else if (entry is BogDb.Core.Catalog.RelGroupCatalogEntry)
             RelTables[tableName].DropProperty(propertyName);
+        GraphLog.AppendSchemaChange(GraphLogRecordType.DropProperty, tableName, propertyName);
     }
 
     internal void AlterTableRename(Transaction.Transaction transaction, string tableName, string newTableName)
@@ -2472,6 +2475,7 @@ public class BogDatabase : IDisposable
             RelTables[newTableName] = table;
             BindTablePersistenceSurface(newTableName, table);
         }
+        GraphLog.AppendSchemaChange(GraphLogRecordType.RenameTable, tableName, newTableName);
     }
 
     internal void AlterTableRenameProperty(Transaction.Transaction transaction, string tableName, string propertyName, string newPropertyName)
@@ -2501,6 +2505,7 @@ public class BogDatabase : IDisposable
         {
             RelTables[tableName].RenameProperty(propertyName, newPropertyName);
         }
+        GraphLog.AppendSchemaChange(GraphLogRecordType.RenameProperty, tableName, propertyName, new() { ["name"] = newPropertyName });
     }
 
     internal void AlterTableConnectionChange(
@@ -2665,10 +2670,10 @@ public class BogDatabase : IDisposable
             Options.BufferPoolSizeBytes,
             Options.MaxMappedDatabaseSizeBytes,
             StorageManager.GetWAL());
-        TransactionManager = new TransactionManager(StorageManager, DiscardPendingRecoveryArtifacts);
+        TransactionManager = new TransactionManager(StorageManager, DiscardPendingRecoveryArtifacts, Catalog);
         GraphLog = new Storage.GraphLogWriter(path, StorageManager.GetWAL(), _isInMemory, IsReadOnly);
         GraphStore = new Storage.GraphStore(path, _isInMemory);
-        _columnFactory = new Storage.Table.ColumnFactory(BufferManager, path, _isInMemory);
+        _columnFactory = new Storage.Table.ColumnFactory(BufferManager, path, _isInMemory || IsReadOnly);
         BindTablePersistenceSurfaces();
         RegisterCatalogTableFunctions();
         if (!_isInMemory) Catalog.OpenSequenceStore(path, IsReadOnly ? null : preAcquiredLockManager);
@@ -2703,17 +2708,21 @@ public class BogDatabase : IDisposable
 
     // Pin all components, including links in the target of another directory link.
     // Later checkpoints must use the same directory as the database lock.
-    private static string ResolveDatabaseDirectory(string path, int linksFollowed = 0)
+    private static string ResolveDatabaseDirectory(string path, bool allowMissingParents, int linksFollowed = 0)
     {
         var root = Path.GetPathRoot(path)!;
         var current = root;
+        bool currentIsLinkTarget = false;
         foreach (var component in path[root.Length..].Split(Path.DirectorySeparatorChar,
                      StringSplitOptions.RemoveEmptyEntries))
         {
+            if ((currentIsLinkTarget || File.Exists(current)) && !Directory.Exists(current))
+                throw new DirectoryNotFoundException($"Cannot traverse '{current}' in database path '{path}'.");
+            currentIsLinkTarget = false;
             if (component == ".") continue;
             if (component == "..")
             {
-                if (!Directory.Exists(current))
+                if (!allowMissingParents && !Directory.Exists(current))
                     throw new DirectoryNotFoundException($"Cannot traverse '{current}' in database path '{path}'.");
                 current = Path.GetDirectoryName(current) ?? root;
                 continue;
@@ -2723,7 +2732,8 @@ public class BogDatabase : IDisposable
             if (new DirectoryInfo(current).LinkTarget is not { } target) continue;
             if (++linksFollowed > 64)
                 throw new IOException($"Too many directory links in database path '{path}'.");
-            current = ResolveDatabaseDirectory(Path.Combine(parent, target), linksFollowed);
+            current = ResolveDatabaseDirectory(Path.Combine(parent, target), allowMissingParents: false, linksFollowed);
+            currentIsLinkTarget = true;
         }
         return current;
     }
@@ -2743,7 +2753,7 @@ public class BogDatabase : IDisposable
         var requestedPath = Path.GetFullPath(path);
         // On Unix a symlink preceding ".." must be traversed before its parent.
         path = ResolveDatabaseDirectory(OperatingSystem.IsWindows() ? requestedPath :
-            Path.Combine(Environment.CurrentDirectory, path));
+            Path.Combine(Environment.CurrentDirectory, path), allowMissingParents: !effectiveOptions.ReadOnly);
         if (effectiveOptions.ReadOnly)
         {
             if (!Directory.Exists(path))
@@ -2755,30 +2765,43 @@ public class BogDatabase : IDisposable
             try
             {
                 path = pin.StoragePath;
-                var catalog = LoadCatalog(path) ?? new CatalogModel();
-                var (nodeTables, relTables, replayStart) = LoadGraphData(path);
-
-                bool replayedGraph = false;
-                if (effectiveOptions.ReadCommittedRecoveryState)
+                while (true)
                 {
-                    var walReplayer = new WALReplayer(path);
-                    var replayedWalRecords = walReplayer.ReadCommittedRecordsWithoutTruncation();
-                    ApplyRecoveredCatalogRecords(catalog, nodeTables, relTables, replayedWalRecords);
-
-                    var maxCommittedGraphLogOffset = GetMaxCommittedGraphLogOffset(replayedWalRecords);
-                    if (maxCommittedGraphLogOffset > replayStart)
+                    var catalog = LoadCatalog(path) ?? new CatalogModel();
+                    var (nodeTables, relTables, position) = LoadGraphData(path, ref catalog);
+                    if (effectiveOptions.ReadCommittedRecoveryState)
                     {
-                        Storage.GraphLogReader.ApplyLog(path, nodeTables, relTables, maxCommittedGraphLogOffset, replayStart);
-                        replayedGraph = true;
+                        var generation = WAL.ReadGeneration(path);
+                        bool sameGeneration = position.Generation == generation;
+                        var replayStart = sameGeneration ? position.Offset : 0;
+                        try
+                        {
+                            var records = new WALReplayer(path).ReadCommittedRecordsWithoutTruncation();
+                            var end = GetMaxCommittedGraphLogOffset(records);
+                            ApplyRecoveredCatalogRecords(ref catalog, nodeTables, relTables, records,
+                                sameGeneration ? position.WalOffset : 0);
+                            if (end > replayStart)
+                                GraphLogReader.ApplyLog(path, nodeTables, relTables, end, replayStart);
+                        }
+                        catch (Exception ex) when ((ex is IOException or InvalidDataException) &&
+                            (generation != WAL.ReadGeneration(path) ||
+                             position.SnapshotId != ColumnarTableSerializer.CurrentSnapshotId(Path.Combine(path, GraphDataFileName))))
+                        {
+                            continue;
+                        }
+                        if (generation != WAL.ReadGeneration(path)) continue;
                     }
-                }
 
-                BackfillRelTableMetadata(catalog, relTables);
-                database = new BogDatabase(openedPath, effectiveOptions, catalog, nodeTables, relTables, pin);
-                database.NormalizeLoadedValuesFromCatalog();
-                if (replayedGraph || !database.TryLoadNodeIndexesFromSnapshot())
+                    // WAL and graph-log retirement may race a read-only open. Retry on the
+                    // same directory descriptor if a checkpoint replaced the base snapshot.
+                    if (position.SnapshotId != ColumnarTableSerializer.CurrentSnapshotId(Path.Combine(path, GraphDataFileName)))
+                        continue;
+                    BackfillRelTableMetadata(catalog, relTables);
+                    database = new BogDatabase(openedPath, effectiveOptions, catalog, nodeTables, relTables, pin);
+                    database.NormalizeLoadedValuesFromCatalog();
                     database.RebuildNodeIndexesFromCatalog();
-                return database;
+                    return database;
+                }
             }
             catch
             {
@@ -2788,7 +2811,7 @@ public class BogDatabase : IDisposable
             }
         }
 
-        Directory.CreateDirectory(path);
+        DatabaseFiles.CreateDirectory(path);
         var lockManager = Storage.DatabaseLockManager.Acquire(path, requestedPath);
 
         try
@@ -2801,9 +2824,11 @@ public class BogDatabase : IDisposable
             var shouldApplyGraphLog = ShouldApplyGraphLogFromRecords(path, replayedWalRecords);
             SanitizeGraphLogFromRecords(path, shouldApplyGraphLog, replayedWalRecords);
             var catalog = LoadCatalog(path) ?? new CatalogModel();
-            var (nodeTables, relTables, replayStart) = LoadGraphData(path);
+            var (nodeTables, relTables, position) = LoadGraphData(path, ref catalog);
+            var replayStart = position.StartIn(path);
 
-            ApplyRecoveredCatalogRecords(catalog, nodeTables, relTables, replayedWalRecords);
+            ApplyRecoveredCatalogRecords(ref catalog, nodeTables, relTables, replayedWalRecords,
+                position.Generation == WAL.ReadGeneration(path) ? position.WalOffset : 0);
 
             bool replayedGraph = shouldApplyGraphLog && GetMaxCommittedGraphLogOffset(replayedWalRecords) > replayStart;
             if (replayedGraph)
@@ -2826,14 +2851,20 @@ public class BogDatabase : IDisposable
     }
 
     private static void ApplyRecoveredCatalogRecords(
-        CatalogModel catalog,
+        ref CatalogModel catalog,
         Dictionary<string, NodeTableData> nodeTables,
         Dictionary<string, RelTableData> relTables,
-        IReadOnlyList<WALRecordBase> replayedWalRecords)
+        IReadOnlyList<WALRecordBase> replayedWalRecords, long snapshotWalOffset)
     {
         foreach (var record in replayedWalRecords)
         {
-            if (record is Transaction.CreateCatalogEntryWALRecord createRecord && createRecord.SerializedEntry.Length > 0)
+            if (record.EndOffset <= snapshotWalOffset) continue;
+            if (record is CatalogSnapshotWALRecord snapshot)
+            {
+                using var reader = new BinaryReader(new MemoryStream(snapshot.Catalog));
+                catalog = CatalogModel.Deserialize(reader);
+            }
+            else if (record is Transaction.CreateCatalogEntryWALRecord createRecord && createRecord.SerializedEntry.Length > 0)
             {
                 using var ms = new System.IO.MemoryStream(createRecord.SerializedEntry);
                 using var br = new System.IO.BinaryReader(ms);
@@ -3000,44 +3031,48 @@ public class BogDatabase : IDisposable
     private void WriteSnapshot()
     {
         StorageManager.EnsureDirectoryOwnership();
-        Directory.CreateDirectory(StoragePath);
+        DatabaseFiles.CreateDirectory(StoragePath);
 
         var catalogPath = Path.Combine(StoragePath, CatalogFileName);
+        var catalogBytes = Catalog.SerializeToBytes();
         var stagedCatalog = catalogPath + ".tmp";
         try
         {
-            using (var stream = new FileStream(stagedCatalog, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var writer = new BinaryWriter(stream))
+            using (var stream = DatabaseFiles.Open(stagedCatalog, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                Catalog.Serialize(writer);
-                writer.Flush();
+                stream.Write(catalogBytes);
                 stream.Flush(true);
             }
-            File.Move(stagedCatalog, catalogPath, overwrite: true);
-        }
-        finally { File.Delete(stagedCatalog); }
+            // Flush all page-backed columns to their .kz files and write the manifest
+            _columnFactory?.CheckpointAll();
 
-        // Flush all page-backed columns to their .kz files and write the manifest
-        _columnFactory?.CheckpointAll();
+            var indexDataPath = Path.Combine(StoragePath, IndexDataFileName);
+            IndexSnapshotSerializer.Write(indexDataPath, NodeIndexes, NodeTables);
 
-        var indexDataPath = Path.Combine(StoragePath, IndexDataFileName);
-        IndexSnapshotSerializer.Write(indexDataPath, NodeIndexes, NodeTables);
+            var graphDataPath = Path.Combine(StoragePath, GraphDataFileName);
+            // Publish the graph and its replay position together. A checkpoint interrupted
+            // before log retirement may be followed by more commits in the same WAL.
+            var position = new ColumnarTableSerializer.ReplayPosition(StorageManager.GetWAL().DatabaseId,
+                checked((long)GraphLog.GetFileSize()))
+            {
+                WalOffset = checked((long)StorageManager.GetWAL().GetFileSize()),
+                Catalog = catalogBytes,
+                SnapshotId = Guid.NewGuid()
+            };
+            var staged = graphDataPath + ".tmp";
+            try
+            {
+                ColumnarTableSerializer.WriteSnapshot(staged, NodeTables, RelTables, position);
+                DatabaseFiles.Replace(staged, graphDataPath);
+            }
+            finally
+            {
+                DatabaseFiles.Delete(staged);
+            }
 
-        var graphDataPath = Path.Combine(StoragePath, GraphDataFileName);
-        // Publish the graph and its replay position together. A checkpoint interrupted
-        // before log retirement may be followed by more commits in the same WAL.
-        var position = new ColumnarTableSerializer.ReplayPosition(StorageManager.GetWAL().DatabaseId,
-            checked((long)GraphLog.GetFileSize()));
-        var staged = graphDataPath + ".tmp";
-        try
-        {
-            ColumnarTableSerializer.WriteSnapshot(staged, NodeTables, RelTables, position);
-            File.Move(staged, graphDataPath, overwrite: true);
+            DatabaseFiles.Replace(stagedCatalog, catalogPath);
         }
-        finally
-        {
-            File.Delete(staged);
-        }
+        finally { DatabaseFiles.Delete(stagedCatalog); }
 
         foreach (var participant in RegisteredExtensionServices.Values.OfType<Extension.IDatabasePersistenceParticipant>())
             participant.Persist(this);
@@ -3064,36 +3099,42 @@ public class BogDatabase : IDisposable
     private static CatalogModel? LoadCatalog(string databasePath)
     {
         var catalogPath = Path.Combine(databasePath, CatalogFileName);
-        if (!File.Exists(catalogPath)) return null;
+        if (!DatabaseFiles.Exists(catalogPath)) return null;
 
-        using var stream = new FileStream(catalogPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        using var stream = DatabaseFiles.Open(catalogPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         using var reader = new BinaryReader(stream);
         return CatalogModel.Deserialize(reader);
     }
 
-    private static (Dictionary<string, NodeTableData> nodeTables, Dictionary<string, RelTableData> relTables, long replayStart) LoadGraphData(string databasePath)
+    private static (Dictionary<string, NodeTableData> nodeTables, Dictionary<string, RelTableData> relTables, ColumnarTableSerializer.ReplayPosition position) LoadGraphData(string databasePath, ref CatalogModel catalog)
     {
         var nodeTables = new Dictionary<string, NodeTableData>();
         var relTables  = new Dictionary<string, RelTableData>();
         var graphDataPath = Path.Combine(databasePath, GraphDataFileName);
-        ColumnarTableSerializer.TryReadSnapshot(graphDataPath, nodeTables, relTables, out var position);
-        return (nodeTables, relTables, position.StartIn(databasePath));
+        if (!ColumnarTableSerializer.TryReadSnapshot(graphDataPath, nodeTables, relTables, out var position) &&
+            ColumnarTableSerializer.CurrentSnapshotId(graphDataPath) != Guid.Empty)
+            throw new InvalidDataException("Cannot read the catalog and graph checkpoint.");
+        if (position.Catalog is { } bytes)
+        {
+            using var reader = new BinaryReader(new MemoryStream(bytes));
+            catalog = CatalogModel.Deserialize(reader);
+        }
+        return (nodeTables, relTables, position);
     }
 
     private static bool ShouldApplyGraphLogFromRecords(string databasePath, IReadOnlyList<WALRecordBase> replayedWalRecords)
     {
         var graphLogPath = Path.Combine(databasePath, "graph-log.bin");
-        if (!File.Exists(graphLogPath))
+        if (!DatabaseFiles.Exists(graphLogPath))
             return false;
 
         // Apply graph-log whenever it has content — the log's own commit
         // framing handles distinguishing committed vs uncommitted data.
-        var graphLogInfo = new System.IO.FileInfo(graphLogPath);
-        if (graphLogInfo.Length > 0)
+        if (DatabaseFiles.Length(graphLogPath) > 0)
             return true;
 
         var graphDataPath = Path.Combine(databasePath, GraphDataFileName);
-        if (!File.Exists(graphDataPath))
+        if (!DatabaseFiles.Exists(graphDataPath))
             return true;
 
         return false;
@@ -3105,12 +3146,12 @@ public class BogDatabase : IDisposable
         IReadOnlyList<WALRecordBase> replayedWalRecords)
     {
         var graphLogPath = Path.Combine(databasePath, "graph-log.bin");
-        if (!File.Exists(graphLogPath))
+        if (!DatabaseFiles.Exists(graphLogPath))
             return;
 
         if (!shouldApplyGraphLog)
         {
-            using var clearStream = new FileStream(graphLogPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+            using var clearStream = DatabaseFiles.Open(graphLogPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
             clearStream.SetLength(0);
             clearStream.Flush(true);
             return;
@@ -3132,10 +3173,10 @@ public class BogDatabase : IDisposable
         // If no commits were found (maxCommittedOffset == -1), the graph-log
         // data is entirely uncommitted — truncate to 0.
         var targetLength = maxCommittedOffset >= 0 ? maxCommittedOffset : 0;
-        var currentLength = new System.IO.FileInfo(graphLogPath).Length;
+        var currentLength = DatabaseFiles.Length(graphLogPath);
         if (currentLength > targetLength)
         {
-            using var fs = new FileStream(graphLogPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+            using var fs = DatabaseFiles.Open(graphLogPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
             fs.SetLength(targetLength);
             fs.Flush(true);
         }

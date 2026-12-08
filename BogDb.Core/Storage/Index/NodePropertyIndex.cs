@@ -441,7 +441,7 @@ public sealed class NodePropertyIndex
     /// </summary>
     internal void LoadDiskBackedIndex(string propertyName, string filePath)
     {
-        if (System.IO.File.Exists(filePath))
+        if (DatabaseFiles.Exists(filePath))
             _indexes[propertyName] = new DiskBackedNodeIndex(filePath);
     }
 

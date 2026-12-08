@@ -642,6 +642,60 @@ public sealed class CypherBindingRegressionTests : IDisposable
     }
 
     [Fact]
+    public void UnionDeleteUsesTheSelectedNodesTable()
+    {
+        Run("CREATE NODE TABLE Other(id INT64, PRIMARY KEY(id))");
+        Run("UNWIND [1,2] AS k CREATE (:Other {id:k})");
+        SeedThreeNodes();
+        Run("CALL { MATCH (p:P {id:1}) RETURN p AS selected UNION ALL " +
+            "MATCH (q:P {id:2}) RETURN q AS second } DELETE selected RETURN count(*)");
+        Assert.Equal(new long[] { 1, 2 }, Run("MATCH (p:Other) RETURN p.id ORDER BY p.id").Select(r => r.GetInt64(0)));
+        Assert.Equal(3L, Assert.Single(Run("MATCH (p:P) RETURN p.id")).GetInt64(0));
+    }
+
+    [Fact]
+    public void ScalarUnionArmCannotDeleteItsHiddenNode()
+    {
+        SeedThreeNodes();
+        var result = _conn.Query("CALL { MATCH (p:P {id:1}) RETURN p UNION ALL MATCH (s:P {id:2}) " +
+            "WITH s AS q RETURN 42 AS q } DELETE p RETURN count(*)");
+        Assert.Contains("DELETE requires a graph entity", result.ErrorMessage);
+        Assert.Equal(3L, Run("MATCH (p:P) RETURN count(*)").GetNext().GetInt64(0));
+    }
+
+    [Fact]
+    public void FallbackWildcardWidthMustFitResolvedSchema()
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        _db.FunctionRegistry.Register(new FunctionRows("vary", args => Equals(args[0], 1L)
+            ? new() { ["a"] = 10L, ["b"] = 20L } : new() { ["e"] = 30L }));
+        var result = _conn.Query("UNWIND [1,2] AS k CALL { WITH k AS arg WHERE arg=2 CALL one() YIELD * RETURN * " +
+            "UNION ALL WITH k AS z CALL vary(z) YIELD * RETURN * } RETURN *");
+        Assert.Contains("same number of columns", result.ErrorMessage);
+    }
+
+    [Fact]
+    public void FallbackWildcardMayBorrowTheNameOfAFixedColumn()
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        var rows = Run("UNWIND [1,2] AS k CALL { WITH k AS arg WHERE arg=2 CALL one() YIELD * RETURN * " +
+            "UNION ALL RETURN 42 AS x,99 AS arg } RETURN *");
+        Assert.Equal(new[] { "k", "arg", "v" }, rows.ColumnNames);
+        Assert.Equal(new long[] { 42, 2, 42 }, rows.Select(r => r.GetInt64(1)));
+        Assert.Equal(new long[] { 99, 1, 99 }, rows.Select(r => r.GetInt64(2)));
+    }
+
+    [Fact]
+    public void OptionalMatchPreservesTheScalarReboundInsideACorrelatedCall()
+    {
+        SeedThreeNodes();
+        var rows = Run("UNWIND [1,2] AS k CALL { WITH k AS arg UNWIND [7,8] AS k " +
+            "OPTIONAL MATCH (q:P {id:1}) RETURN k AS local,q.id AS matched } RETURN local,matched");
+        Assert.Equal(new long[] { 7, 8, 7, 8 }, rows.Select(r => r.GetInt64(0)));
+        Assert.All(rows, row => Assert.Equal(1L, row.GetInt64(1)));
+    }
+
+    [Fact]
     public void OriginalPublicConstructorsRemainCallableByCompiledClients()
     {
         var binder = typeof(Core.Binder.Binder).GetConstructor(

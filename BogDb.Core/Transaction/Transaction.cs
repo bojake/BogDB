@@ -25,6 +25,7 @@ public enum TransactionType : byte
 /// </summary>
 public sealed class Transaction 
 {
+    internal ulong CatalogVersionAtStart { get; set; }
     internal bool IsAutoCommit { get; set; }
     internal bool RollbackOnly { get; set; }
 

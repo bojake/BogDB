@@ -25,14 +25,14 @@ namespace BogDb.Core.Storage
             {
                 if (_readOnly)
                 {
-                    _fileStream = new FileStream(dataPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.RandomAccess);
+                    _fileStream = DatabaseFiles.Open(dataPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.RandomAccess);
                 }
                 else
                 {
                     // FileShare.Read allows concurrent readers to open the same data file.
                     // Write exclusivity is enforced by DatabaseLockManager's .lock file,
                     // not at the data file handle level.
-                    _fileStream = new FileStream(dataPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.RandomAccess);
+                    _fileStream = DatabaseFiles.Open(dataPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.RandomAccess);
                 }
             }
             catch (IOException ex)

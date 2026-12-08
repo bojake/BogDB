@@ -1,3 +1,4 @@
+using BogDb.Core.Storage;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -180,8 +181,8 @@ public class FtsExtension : IExtension
             fresh.Add((definition, index, database.EnumerateNodeRows(definition.TableName).Count()));
         }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        DatabaseFiles.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var stream = DatabaseFiles.Open(path, FileMode.Create, FileAccess.Write, FileShare.None);
         using var writer = new BinaryWriter(stream);
         writer.Write(IndexFileVersion);
         writer.Write(fresh.Count);
@@ -202,10 +203,10 @@ public class FtsExtension : IExtension
     internal void LoadIndexes(BogDatabase database)
     {
         var path = GetIndexDataPath(database);
-        if (path == null || !File.Exists(path))
+        if (path == null || !DatabaseFiles.Exists(path))
             return;
 
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var reader = new BinaryReader(stream);
         if (stream.Length == 0 || reader.ReadInt32() != IndexFileVersion)
             return;
@@ -248,21 +249,21 @@ public class FtsExtension : IExtension
         if (path == null)
             return;
 
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        DatabaseFiles.CreateDirectory(Path.GetDirectoryName(path)!);
         var ordered = Definitions.Values
             .OrderBy(definition => definition.TableName, StringComparer.OrdinalIgnoreCase)
             .ThenBy(definition => definition.IndexName, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        File.WriteAllText(path, JsonSerializer.Serialize(ordered));
+        DatabaseFiles.WriteAllText(path, JsonSerializer.Serialize(ordered));
     }
 
     internal void LoadDefinitions(BogDatabase database)
     {
         var path = GetMetadataPath(database);
-        if (path == null || !File.Exists(path))
+        if (path == null || !DatabaseFiles.Exists(path))
             return;
 
-        var definitions = JsonSerializer.Deserialize<List<FtsIndexDefinition>>(File.ReadAllText(path));
+        var definitions = JsonSerializer.Deserialize<List<FtsIndexDefinition>>(DatabaseFiles.ReadAllText(path));
         if (definitions == null)
             return;
 

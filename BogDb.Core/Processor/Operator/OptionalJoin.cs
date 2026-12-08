@@ -27,7 +27,7 @@ public sealed class OptionalJoin : PhysicalOperator
     private List<ExecutionState>? _currentMatches;
     private int _matchIndex;
 
-    internal IReadOnlyList<string> NullableVariables { get; init; } = [];
+    internal IReadOnlySet<string>? NullableVariables { get; init; }
 
     public OptionalJoin(
         PhysicalOperator leftChild,
@@ -68,7 +68,7 @@ public sealed class OptionalJoin : PhysicalOperator
             if (_currentMatches == null || _currentMatches.Count == 0)
             {
                 context.RestoreState(_currentLeftState);
-                foreach (var name in NullableVariables)
+                foreach (var name in NullableVariables ?? Enumerable.Empty<string>())
                 {
                     (context.CurrentVariableIds ??= new())[name] = null!;
                     context.CurrentVariableProperties?.Remove(name);
@@ -82,7 +82,8 @@ public sealed class OptionalJoin : PhysicalOperator
             // Emit next match
             if (_matchIndex < _currentMatches.Count)
             {
-                var merged = ExecutionState.Merge(_currentLeftState, _currentMatches[_matchIndex++]);
+                var match = _currentMatches[_matchIndex++];
+                var merged = ExecutionState.Merge(_currentLeftState, NullableVariables == null ? match : match.Import(NullableVariables));
                 context.RestoreState(merged);
                 context.CurrentProjectionRow = null;
                 return true;

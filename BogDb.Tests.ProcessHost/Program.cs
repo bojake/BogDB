@@ -11,6 +11,16 @@ try
 {
     switch (args[0])
     {
+        case "exit-after-alter":
+        {
+            var db = BogDatabase.Open(args[1]);
+            var conn = new BogConnection(db);
+            Directory.CreateDirectory(Path.Combine(args[1], args[2]));
+            var result = conn.Query(args[3]);
+            if (!result.IsSuccess) throw new InvalidOperationException(result.ErrorMessage);
+            Environment.Exit(0);
+            return 0;
+        }
         case "exit-during-catalog-checkpoint":
         case "exit-after-stale-commit":
         case "exit-after-stale-write":

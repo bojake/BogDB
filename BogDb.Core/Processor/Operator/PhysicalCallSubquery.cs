@@ -23,6 +23,7 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
     internal DynamicYieldExpression[] ExportedWildcards { get; init; } = [];
     private readonly Queue<ExecutionState> _buffered = new();
     private bool _discoveryRegistered;
+    private readonly Dictionary<string, int> _fallbackWidths = new();
 
     private readonly PhysicalOperator _outerChild;
     private readonly PhysicalOperator _innerRoot;
@@ -197,8 +198,10 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
             (context.CurrentScalarBindings ??= new())[name] = row[i];
             if (inner.CurrentVariableIds?.TryGetValue(name, out var id) == true)
                 (context.CurrentVariableIds ??= new())[name] = id;
+            else context.CurrentVariableIds?.Remove(name);
             if (inner.CurrentVariableProperties?.TryGetValue(name, out var props) == true)
                 (context.CurrentVariableProperties ??= new())[name] = props;
+            else context.CurrentVariableProperties?.Remove(name);
         }
     }
 
@@ -244,8 +247,17 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
         bool inferred, List<ExecutionState> rows)
     {
         var key = slot.VariableName;
-        if (!inferred)
+        if (inferred)
         {
+            if ((_fallbackWidths.TryGetValue(key, out var prior) && prior != names.Count) ||
+                (context.YieldColumns.TryGetValue(key, out var known) && known.Count != names.Count))
+                throw new InvalidOperationException("UNION branches must return the same number of columns.");
+            _fallbackWidths[key] = names.Count;
+        }
+        else
+        {
+            if (_fallbackWidths.TryGetValue(key, out var width) && width != names.Count)
+                throw new InvalidOperationException("UNION branches must return the same number of columns.");
             if (context.InferredUnionSlots.Remove(key))
                 context.YieldColumns[key].Clear();
             context.RegisterYieldColumns(slot, names);

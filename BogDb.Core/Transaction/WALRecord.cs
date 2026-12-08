@@ -34,6 +34,7 @@ public enum WALLogicalRecordType : byte
     REL_UPDATE_RECORD = 35,
 
     LOAD_EXTENSION_RECORD = 100,
+    CATALOG_SNAPSHOT_RECORD = 101,
 
     CHECKPOINT_RECORD = 254,
 }
@@ -75,6 +76,7 @@ public struct WALFileHeader
 /// </summary>
 public abstract class WALRecordBase
 {
+    internal long EndOffset { get; set; }
     public abstract WALLogicalRecordType RecordType { get; }
 
     public void SerializeWithHeader(BinaryWriter writer)
@@ -106,6 +108,7 @@ public abstract class WALRecordBase
             WALLogicalRecordType.BEGIN_TRANSACTION_RECORD => BeginTransactionWALRecord.DeserializeBody(reader),
             WALLogicalRecordType.COMMIT_RECORD => CommitWALRecord.DeserializeBody(reader),
             WALLogicalRecordType.CHECKPOINT_RECORD => CheckpointWALRecord.DeserializeBody(reader),
+            WALLogicalRecordType.CATALOG_SNAPSHOT_RECORD => CatalogSnapshotWALRecord.Read(reader),
             WALLogicalRecordType.CREATE_CATALOG_ENTRY_RECORD => CreateCatalogEntryWALRecord.DeserializeBody(reader),
             WALLogicalRecordType.DROP_CATALOG_ENTRY_RECORD => DropCatalogEntryWALRecord.DeserializeBody(reader),
             WALLogicalRecordType.ALTER_TABLE_ENTRY_RECORD => AlterTableEntryWALRecord.DeserializeBody(reader),
@@ -121,6 +124,26 @@ public abstract class WALRecordBase
             WALLogicalRecordType.LOAD_EXTENSION_RECORD => LoadExtensionWALRecord.DeserializeBody(reader),
             _ => throw new InvalidDataException($"Unknown or invalid WAL record type: {type}")
         };
+    }
+}
+
+internal sealed class CatalogSnapshotWALRecord(byte[] catalog) : WALRecordBase
+{
+    internal byte[] Catalog { get; } = catalog;
+    public override WALLogicalRecordType RecordType => WALLogicalRecordType.CATALOG_SNAPSHOT_RECORD;
+    protected override void Serialize(BinaryWriter writer)
+    {
+        writer.Write(Catalog.Length);
+        writer.Write(Catalog);
+    }
+    internal static CatalogSnapshotWALRecord Read(BinaryReader reader)
+    {
+        var length = reader.ReadInt32();
+        if (length < 0) throw new InvalidDataException("Invalid catalog snapshot length.");
+        if (length > reader.BaseStream.Length - reader.BaseStream.Position) throw new EndOfStreamException();
+        var bytes = reader.ReadBytes(length);
+        if (bytes.Length != length) throw new EndOfStreamException();
+        return new(bytes);
     }
 }
 

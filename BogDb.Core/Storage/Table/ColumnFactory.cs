@@ -41,7 +41,7 @@ public sealed class ColumnFactory : IDisposable
         if (!_isInMemory)
         {
             _columnsDir = Path.Combine(dbPath, ColumnsDirName);
-            Directory.CreateDirectory(_columnsDir);
+            DatabaseFiles.CreateDirectory(_columnsDir);
         }
         else
         {
@@ -85,11 +85,11 @@ public sealed class ColumnFactory : IDisposable
         if (_isInMemory) return null;
 
         var manifestPath = Path.Combine(_columnsDir, ManifestFileName);
-        if (!File.Exists(manifestPath)) return null;
+        if (!DatabaseFiles.Exists(manifestPath)) return null;
 
         try
         {
-            var json = File.ReadAllText(manifestPath);
+            var json = DatabaseFiles.ReadAllText(manifestPath);
             var entries = JsonSerializer.Deserialize<ManifestEntry[]>(json);
             if (entries == null || entries.Length == 0) return null;
 
@@ -98,7 +98,7 @@ public sealed class ColumnFactory : IDisposable
             foreach (var entry in entries)
             {
                 var filePath = Path.Combine(_columnsDir, entry.FileName);
-                if (!File.Exists(filePath)) continue;
+                if (!DatabaseFiles.Exists(filePath)) continue;
 
                 var fileIndex = (uint)Interlocked.Increment(ref _nextFileIndex);
                 var fileHandle = _bufferManager.GetFileHandle(filePath, 0x00, fileIndex);
@@ -189,7 +189,7 @@ public sealed class ColumnFactory : IDisposable
 
         var json = JsonSerializer.Serialize(entries, new JsonSerializerOptions { WriteIndented = true });
         var manifestPath = Path.Combine(_columnsDir, ManifestFileName);
-        File.WriteAllText(manifestPath, json);
+        DatabaseFiles.WriteAllText(manifestPath, json);
     }
 
     private static string SanitizeFileName(string name)

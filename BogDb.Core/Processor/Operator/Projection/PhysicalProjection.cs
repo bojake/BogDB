@@ -40,6 +40,14 @@ public sealed class PhysicalProjection : PhysicalOperator
             context.CurrentScalarBindings[_projectionItems[i].ColumnName] = values[i];
 
         context.ProjectGraphAliases(_graphAliases);
+        for (var i = 0; i < _projectionItems.Count; i++)
+        {
+            var item = _projectionItems[i];
+            if (item.Expression is VariableExpression { IsGraphEntity: true } ||
+                values[i] is Main.NodeProperties or Main.RelationshipValue) continue;
+            context.CurrentVariableIds?.Remove(item.ColumnName);
+            context.CurrentVariableProperties?.Remove(item.ColumnName);
+        }
         context.CurrentProjectionRow = values;
         return true;
     }

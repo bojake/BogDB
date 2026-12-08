@@ -27,8 +27,8 @@ internal sealed class GraphLogWriter : IDisposable
 
         if (_inMemory || _readOnly) return;
 
-        Directory.CreateDirectory(dbPath);
-        _stream = new FileStream(_logPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+        DatabaseFiles.CreateDirectory(dbPath);
+        _stream = DatabaseFiles.Open(_logPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         _stream.Seek(0, SeekOrigin.End);
         _writer = new BinaryWriter(_stream, Encoding.UTF8, leaveOpen: true);
     }
@@ -65,6 +65,9 @@ internal sealed class GraphLogWriter : IDisposable
         var type = properties == null ? GraphLogRecordType.RelDeleteAt : GraphLogRecordType.RelReplaceAt;
         AppendRecord(type, tableName, key.From, key.To, properties, ordinal);
     }
+
+    internal void AppendSchemaChange(GraphLogRecordType type, string table, string name, Dictionary<string, object>? arguments = null)
+        => AppendRecord(type, table, name, null, arguments);
 
     public void Clear()
     {
@@ -160,9 +163,9 @@ internal static class GraphLogReader
         long maxOffset, long startOffset = 0)
     {
         var logPath = Path.Combine(dbPath, "graph-log.bin");
-        if (!File.Exists(logPath)) return;
+        if (!DatabaseFiles.Exists(logPath)) return;
 
-        using var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var stream = DatabaseFiles.Open(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         if (stream.Length == 0 || maxOffset <= 0) return;
 
         stream.Position = startOffset;

@@ -530,8 +530,10 @@ public sealed class BogDatabaseOptionsTests
         finally { Directory.Delete(root, true); }
     }
 
-    [Fact]
-    public async Task ReadOnlyRecoveryUsesTheDirectoryItOpenedForTheCatalog()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadOnlyRecoveryUsesOneDirectoryAndCheckpointGeneration(bool concurrentRename)
     {
         if (OperatingSystem.IsWindows()) return;
         var root = Directory.CreateTempSubdirectory().FullName;
@@ -541,6 +543,7 @@ public sealed class BogDatabaseOptionsTests
         {
             SeedRecoveryDatabase(live, 11);
             SeedRecoveryDatabase(backup, 22);
+            using var checkpointWriter = concurrentRename ? BogDatabase.Open(live) : null;
             var catalog = Path.Combine(live, "catalog.bin");
             var bytes = File.ReadAllBytes(catalog);
             File.Delete(catalog);
@@ -553,13 +556,23 @@ public sealed class BogDatabaseOptionsTests
             await Task.Run(() =>
             {
                 using var writer = new FileStream(catalog, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                if (checkpointWriter != null)
+                {
+                    using var writerConnection = new BogConnection(checkpointWriter);
+                    var rename = writerConnection.Query("ALTER TABLE P RENAME TO Human");
+                    Assert.True(rename.IsSuccess, rename.ErrorMessage);
+                }
                 Directory.Move(live, Path.Combine(root, "archive"));
                 Directory.Move(backup, live);
                 writer.Write(bytes);
             }).WaitAsync(TimeSpan.FromSeconds(15));
             using var db = await openingReader.WaitAsync(TimeSpan.FromSeconds(15));
             using var conn = new BogConnection(db);
-            Assert.Equal(11L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+            var table = concurrentRename ? "Human" : "P";
+            Assert.Equal(11L, Assert.Single(conn.Query($"MATCH (p:{table}) RETURN p.id")).GetInt64(0));
+            // Restore the writer's public pathname before its final checkpoint.
+            Directory.Move(live, backup);
+            Directory.Move(Path.Combine(root, "archive"), live);
         }
         finally { Directory.Delete(root, true); }
     }
@@ -586,6 +599,122 @@ public sealed class BogDatabaseOptionsTests
             finally { Directory.Delete(staged); }
         }
         finally { Directory.Delete(path, true); }
+    }
+
+    [Theory]
+    [InlineData("catalog.bin.tmp", "ALTER TABLE P ADD age INT64 DEFAULT 42", "MATCH (p:P) RETURN p.age", 42L)]
+    [InlineData("graph-data.bin.tmp", "ALTER TABLE P RENAME TO Human", "MATCH (p:Human) RETURN p.id", 11L)]
+    public async Task CommittedAlterSurvivesInterruptedCheckpoint(string blockedFile, string alter, string query, long expected)
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            using var child = StartProcessHost("exit-after-alter", live, blockedFile, alter);
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 22);
+            Directory.Delete(Path.Combine(archive, blockedFile));
+            foreach (var options in new[] { new BogDatabaseOptions().WithReadOnly().WithReadCommittedRecoveryState(), new BogDatabaseOptions() })
+            {
+                using var db = BogDatabase.Open(archive, options);
+                using var conn = new BogConnection(db);
+                Assert.Equal(expected, Assert.Single(conn.Query(query)).GetInt64(0));
+            }
+            using var replacement = BogDatabase.Open(live);
+            using var reader = new BogConnection(replacement);
+            Assert.Equal(22L, Assert.Single(reader.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void WritableOpenCanTraverseMissingParentOnCreate()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var parent = Directory.CreateDirectory(Path.Combine(root, "parent")).FullName;
+            var through = OperatingSystem.IsWindows() ? parent :
+                Directory.CreateSymbolicLink(Path.Combine(root, "alias"), parent).FullName;
+            SeedRecoveryDatabase(Path.Combine(through, "missing", "sub", "..", "db"), 11);
+            using var db = BogDatabase.Open(Path.Combine(parent, "missing", "db"));
+            using var conn = new BogConnection(db);
+            Assert.Equal(11L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public async Task MacRemovableVolumeSupportsWritersReadersAndDirectoryReplacement(string fileSystem)
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var image = Path.Combine(root, "volume.dmg");
+        var mount = Directory.CreateDirectory(Path.Combine(root, "volume")).FullName;
+        async Task RunDiskTool(params string[] args)
+        {
+            var start = new ProcessStartInfo("/usr/bin/hdiutil") { RedirectStandardError = true };
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+            using var process = Process.Start(start)!;
+            await WaitForExitAsync(process, 60000);
+            Assert.True(process.ExitCode == 0, await process.StandardError.ReadToEndAsync());
+        }
+
+        try
+        {
+            await RunDiskTool("create", "-size", "96m", "-fs", fileSystem, "-volname", "BOGDBTEST", image);
+            await RunDiskTool("attach", "-nobrowse", "-mountpoint", mount, image);
+            try
+            {
+                var live = Path.Combine(mount, "live");
+                var archive = Path.Combine(mount, "archive");
+                var backup = Path.Combine(mount, "backup");
+                SeedRecoveryDatabase(live, 11);
+                SeedRecoveryDatabase(backup, 22);
+                using (var db = BogDatabase.Open(live))
+                {
+                    using var writer = new BogConnection(db);
+                    Assert.True(writer.Query("CREATE (:P {id:12})").IsSuccess);
+                    db.Checkpoint();
+                    using var ro = BogDatabase.Open(live, new BogDatabaseOptions().WithReadOnly());
+                    using var reader = new BogConnection(ro);
+                    Assert.Equal(new long[] { 11, 12 }, reader.Query("MATCH (p:P) RETURN p.id ORDER BY p.id").Select(r => r.GetInt64(0)));
+                    db.Catalog.CreateTableEntry(Core.Transaction.Transaction.DUMMY_TRANSACTION, new MoveDuringSerialization(() =>
+                    {
+                        Directory.Move(live, archive);
+                        Directory.Move(backup, live);
+                    }));
+                    try
+                    {
+                        db.Checkpoint();
+                        Assert.Contains("moved or replaced", writer.Query("CREATE (:P {id:99})").ErrorMessage);
+                    }
+                    finally
+                    {
+                        if (Directory.Exists(archive))
+                        {
+                            Directory.Move(live, backup);
+                            Directory.Move(archive, live);
+                        }
+                    }
+                }
+                using var replacement = BogDatabase.Open(backup, new BogDatabaseOptions().WithReadOnly());
+                using var conn = new BogConnection(replacement);
+                Assert.Equal(22L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+            }
+            finally { await RunDiskTool("detach", mount); }
+        }
+        finally
+        {
+            // A failed detach must never recursively delete a mounted volume.
+            if (!Directory.EnumerateFileSystemEntries(mount).Any()) Directory.Delete(root, true);
+        }
     }
 
     private static Process StartProcessHost(params string[] args)

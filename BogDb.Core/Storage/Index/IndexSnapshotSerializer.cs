@@ -33,7 +33,7 @@ internal static class IndexSnapshotSerializer
         IReadOnlyDictionary<string, NodePropertyIndex> indexes,
         IReadOnlyDictionary<string, NodeTableData> nodeTables)
     {
-        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var stream = DatabaseFiles.Open(path, FileMode.Create, FileAccess.Write, FileShare.None);
         using var writer = new BinaryWriter(stream);
 
         writer.Write(CurrentVersion);
@@ -92,10 +92,10 @@ internal static class IndexSnapshotSerializer
 
     public static IndexSnapshot? TryRead(string path)
     {
-        if (!File.Exists(path))
+        if (!DatabaseFiles.Exists(path))
             return null;
 
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var reader = new BinaryReader(stream);
 
         if (stream.Length == 0)

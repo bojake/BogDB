@@ -25,12 +25,14 @@ namespace BogDb.Core.Transaction
         private readonly StorageManager _storageManager;
 
         private readonly Action<Transaction>? _discardRecoveryArtifacts;
+        private readonly Catalog.Catalog? _catalog;
 
         public TransactionManager(StorageManager storageManager) : this(storageManager, null) { }
 
-        internal TransactionManager(StorageManager storageManager, Action<Transaction>? discardRecoveryArtifacts)
+        internal TransactionManager(StorageManager storageManager, Action<Transaction>? discardRecoveryArtifacts, Catalog.Catalog? catalog = null)
         {
             _storageManager = storageManager;
+            _catalog = catalog;
             _discardRecoveryArtifacts = discardRecoveryArtifacts;
             _lastTransactionID = Transaction.START_TRANSACTION_ID;
             _lastTimestamp = 1;
@@ -67,6 +69,7 @@ namespace BogDb.Core.Transaction
                             // Log BEGIN_TRANSACTION to the WAL (C++ parity: wal_replayer.cpp)
                             if (type == TransactionType.WRITE)
                             {
+                                transaction.CatalogVersionAtStart = _catalog?.Version ?? 0;
                                 transaction.CaptureRecoveryOffsets(_storageManager.GetWAL().GetFileSize(),
                                     checked((ulong)_storageManager.GetGraphLogFileSize()));
                                 _storageManager.GetWAL().LogBeginTransaction();
@@ -100,6 +103,9 @@ namespace BogDb.Core.Transaction
                     case TransactionType.WRITE:
                     {
                         _storageManager.EnsureDirectoryOwnership();
+                        if (transaction.IsWriteTransaction() && !_storageManager.IsInMemory &&
+                            _catalog != null && transaction.CatalogVersionAtStart != _catalog.Version)
+                            _storageManager.GetWAL().LogCatalogSnapshot(_catalog.SerializeToBytes());
                         _lastTimestamp++;
                         transaction.Commit(_lastTimestamp);
                         transaction.CommitVersionedChanges();
