@@ -837,6 +837,105 @@ public sealed class BogDatabaseOptionsTests
         finally { Directory.Delete(root, true); }
     }
 
+    [Theory]
+    [InlineData("rename", "tag", 42)]
+    [InlineData("add", "tag", 87)]
+    [InlineData("reuse", "val", 87)]
+    public async Task RolledBackPropertyDdlRecoversRowValues(string operation, string field, long expected)
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            using (var db = BogDatabase.Open(live))
+            using (var conn = new BogConnection(db))
+            {
+                Assert.True(conn.Query("CREATE NODE TABLE P(id INT64, val INT64, PRIMARY KEY(id))").IsSuccess);
+                Assert.True(conn.Query("CREATE (:P {id:11,val:42})").IsSuccess);
+            }
+            string[] ddl = operation switch
+            {
+                "rename" => ["ALTER TABLE P RENAME val TO tag"],
+                "add" => ["ALTER TABLE P ADD tag INT64 DEFAULT 87"],
+                _ => ["ALTER TABLE P DROP val", "ALTER TABLE P ADD val INT64 DEFAULT 87"]
+            };
+            using var child = StartProcessHost(["exit-after-alter", live, "graph-data.bin.tmp", "BEGIN TRANSACTION",
+                .. ddl, "CREATE (:P {id:99})", "ROLLBACK", "CREATE NODE TABLE Other(id INT64, PRIMARY KEY(id))"]);
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 77);
+            Directory.Delete(Path.Combine(archive, "graph-data.bin.tmp"));
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                using var conn = new BogConnection(db);
+                Assert.Equal(expected, Assert.Single(conn.Query($"MATCH (p:P) RETURN p.{field}")).GetInt64(0));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void LegacyDataCommitsFollowTableIdsAcrossUnloggedRenames()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            using (var db = BogDatabase.Open(live))
+            using (var conn = new BogConnection(db))
+            {
+                Assert.True(conn.Query("CREATE NODE TABLE Q(id INT64, PRIMARY KEY(id))").IsSuccess);
+                Assert.True(conn.Query("CREATE (:Q {id:21})").IsSuccess);
+            }
+
+            // Emit the old writer's actual record sequence. It logged each insert's OID
+            // and graph name, but only the final catalog after the three renames.
+            using (var db = BogDatabase.Open(live, new BogDatabaseOptions().WithReadOnly()))
+            using (var wal = new WAL(live, false, false))
+            using (var graph = new GraphLogWriter(live, wal, false))
+            {
+                var tx = BogDb.Core.Transaction.Transaction.DUMMY_TRANSACTION;
+                foreach (var (from, to, key) in new[] { ("P", "Mid", 12L), ("Q", "P", 22L), ("Mid", "Q", 13L) })
+                {
+                    db.Catalog.RenameTableEntry(tx, from, to);
+                    uint id = (uint)db.Catalog.GetTableCatalogEntry(tx, to)!.TableID;
+                    wal.LogBeginTransaction();
+                    wal.LogTableInsertion(id, 0, ["id"], [[key]]);
+                    graph.AppendNode(to, key, new() { ["id"] = key });
+                    wal.LogAndFlushCommit(tx, (long)graph.GetFileSize());
+                }
+                // Both OIDs appear in one commit. A transaction-wide ID alone cannot
+                // distinguish these writes to the two reused names.
+                wal.LogBeginTransaction();
+                foreach (var (name, key) in new[] { ("P", 23L), ("Q", 14L) })
+                {
+                    uint id = (uint)db.Catalog.GetTableCatalogEntry(tx, name)!.TableID;
+                    wal.LogTableInsertion(id, 0, ["id"], [[key]]);
+                    graph.AppendNode(name, key, new() { ["id"] = key });
+                }
+                wal.LogAndFlushCommit(tx, (long)graph.GetFileSize());
+                wal.LogBeginTransaction();
+                wal.LogCatalogSnapshot(db.Catalog.SerializeToBytes());
+                wal.LogAndFlushCommit(tx, (long)graph.GetFileSize());
+            }
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 77);
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                using var conn = new BogConnection(db);
+                Assert.Equal(new long[] { 21, 22, 23 }, conn.Query("MATCH (p:P) RETURN p.id ORDER BY p.id").Select(row => row.GetInt64(0)));
+                Assert.Equal(new long[] { 11, 12, 13, 14 }, conn.Query("MATCH (p:Q) RETURN p.id ORDER BY p.id").Select(row => row.GetInt64(0)));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task RecoveredTableLookupsUseCatalogCasingRules()
     {
@@ -1257,6 +1356,44 @@ public sealed class BogDatabaseOptionsTests
                 Assert.True(DatabaseFiles.Exists(reader.Name));
             }
             finally { DatabaseFiles.Delete(file); }
+            return Task.CompletedTask;
+        });
+
+    [Theory]
+    [InlineData("ExFAT", false)]
+    [InlineData("ExFAT", true)]
+    [InlineData("MS-DOS FAT32", false)]
+    [InlineData("MS-DOS FAT32", true)]
+    public Task LongStreamNamesReopenThePinnedFile(string fileSystem, bool rename) =>
+        WithMountedVolume(fileSystem, mount =>
+        {
+            using var db = BogDatabase.Open(Path.Combine(mount, "data"));
+            string folder = Path.Combine(db.StoragePath, Path.Combine(Enumerable.Repeat(new string('d', 190), 5).ToArray()));
+            DatabaseFiles.CreateDirectory(folder);
+            var path = Path.Combine(folder, new string('f', 53));
+            DatabaseFiles.WriteAllText(path, "original");
+            using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Assert.True(System.Text.Encoding.UTF8.GetByteCount(Path.Combine(mount, "data", path[(db.StoragePath.Length + 1)..])) > 1024);
+            using (var writer = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                Assert.Equal("original", File.ReadAllText(writer.Name));
+            string published = stream.Name;
+            if (rename)
+            {
+                DatabaseFiles.Replace(path, path + "2");
+                DatabaseFiles.WriteAllText(path, "replacement");
+            }
+            Assert.Equal("original", File.ReadAllText(published));
+            using (var reader = DatabaseFiles.Open(stream.Name, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                Assert.Equal((int)'o', reader.ReadByte());
+                Assert.Equal(0, stream.Position);
+            }
+            if (rename)
+            {
+                using (DatabaseFiles.Open(published, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite)) { }
+                Assert.Equal("replacement", DatabaseFiles.ReadAllText(path));
+                Assert.Equal("", DatabaseFiles.ReadAllText(path + "2"));
+            }
             return Task.CompletedTask;
         });
 

@@ -26,6 +26,7 @@ public enum TransactionType : byte
 public sealed class Transaction 
 {
     internal ulong CatalogVersionAtStart { get; set; }
+    internal List<(ulong TableId, GraphLogRecord Record)>? PropertyChanges { get; set; }
     internal bool IsAutoCommit { get; set; }
     internal bool RollbackOnly { get; set; }
 

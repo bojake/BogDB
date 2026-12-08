@@ -24,7 +24,7 @@ public sealed class PhysicalFilter : PhysicalOperator
     }
 
     private YieldSchemaBuffer? _preparedInput;
-    private Queue<(Projection.PhysicalProjection.PreparedRow Row, bool Matches)>? _checkedRows;
+    private Queue<(Projection.PhysicalProjection.PreparedRow Row, bool? Matches)>? _checkedRows;
 
     internal override bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit)
     {
@@ -39,6 +39,13 @@ public sealed class PhysicalFilter : PhysicalOperator
         _checkedRows = new();
         while (rowLimit > 0 && projection.ReadForDiscovery(context, required) is { } row)
         {
+            if (context.HasRequestedYieldColumns)
+            {
+                _checkedRows.Enqueue((row, null));
+                break;
+            }
+            if (Projection.PhysicalProjection.ReadsExternalState(_predicate, context))
+                context.RestoreState(row.Complete());
             bool matches = ExpressionExecutionHelper.EvaluatePredicate(_predicate, context);
             _checkedRows.Enqueue((row, matches));
             if (matches) rowLimit--;
@@ -46,12 +53,27 @@ public sealed class PhysicalFilter : PhysicalOperator
         return true;
     }
 
+    internal override Projection.PhysicalProjection.PreparedRow? ReadForDiscovery(ExecutionContext context, IReadOnlyCollection<string> required)
+    {
+        if (_preparedInput != null || _checkedRows != null) return base.ReadForDiscovery(context, required);
+        var dependencies = required.ToHashSet(StringComparer.Ordinal);
+        Planner.Planner.CollectReferencedVariables(_predicate, dependencies, null);
+        while (Children[0].ReadForDiscovery(context, dependencies) is { } row)
+        {
+            if (Projection.PhysicalProjection.ReadsExternalState(_predicate, context))
+                context.RestoreState(row.Complete());
+            if (ExpressionExecutionHelper.EvaluatePredicate(_predicate, context)) return row;
+            row.Complete();
+        }
+        return null;
+    }
+
     public override bool GetNextTuple(ExecutionContext context)
     {
         while (_checkedRows != null && _checkedRows.TryDequeue(out var next))
         {
             context.RestoreState(next.Row.Complete());
-            if (next.Matches) return true;
+            if (next.Matches ?? ExpressionExecutionHelper.EvaluatePredicate(_predicate, context)) return true;
         }
         while (_preparedInput?.ReadNext(context) ?? Children[0].GetNextTuple(context))
         {

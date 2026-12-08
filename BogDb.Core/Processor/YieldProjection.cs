@@ -117,4 +117,7 @@ internal sealed class PositionalYieldRow(PositionalYieldSchema schema, object?[]
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }
 
-internal sealed record PositionalYieldSchema(HashSet<string> Columns, Action ResolveNames);
+internal sealed record PositionalYieldSchema(Func<HashSet<string>> GetColumns, Action ResolveNames)
+{
+    internal HashSet<string> Columns => GetColumns();
+}

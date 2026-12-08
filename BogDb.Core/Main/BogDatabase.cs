@@ -2333,6 +2333,14 @@ public class BogDatabase : IDisposable
         Catalog.DropTableEntry(transaction, tableName);
     }
 
+    private void LogPropertyChange(Transaction.Transaction transaction, BogDb.Core.Catalog.TableCatalogEntry table,
+        GraphLogRecordType type, string property, Dictionary<string, object>? arguments = null)
+    {
+        if (!GraphLog.IsEnabled) return;
+        GraphLog.AppendSchemaChange(type, table.Name, property, arguments);
+        (transaction.PropertyChanges ??= []).Add((table.TableID, new(type, table.Name, property, null, arguments ?? [])));
+    }
+
     internal void AlterTableAddProperty(
         Transaction.Transaction transaction,
         string tableName,
@@ -2357,7 +2365,7 @@ public class BogDatabase : IDisposable
             NodeTables[tableName].AddProperty(propertyName, defaultValue);
         else if (entry is BogDb.Core.Catalog.RelGroupCatalogEntry)
             RelTables[tableName].AddProperty(propertyName, defaultValue);
-        GraphLog.AppendSchemaChange(GraphLogRecordType.AddProperty, tableName, propertyName,
+        LogPropertyChange(transaction, entry, GraphLogRecordType.AddProperty, propertyName,
             defaultValue == null ? null : new() { ["default"] = defaultValue });
     }
 
@@ -2383,7 +2391,7 @@ public class BogDatabase : IDisposable
             NodeTables[tableName].DropProperty(propertyName);
         else if (entry is BogDb.Core.Catalog.RelGroupCatalogEntry)
             RelTables[tableName].DropProperty(propertyName);
-        GraphLog.AppendSchemaChange(GraphLogRecordType.DropProperty, tableName, propertyName);
+        LogPropertyChange(transaction, entry, GraphLogRecordType.DropProperty, propertyName);
     }
 
     internal void AlterTableRename(Transaction.Transaction transaction, string tableName, string newTableName)
@@ -2454,7 +2462,7 @@ public class BogDatabase : IDisposable
         {
             RelTables[tableName].RenameProperty(propertyName, newPropertyName);
         }
-        GraphLog.AppendSchemaChange(GraphLogRecordType.RenameProperty, tableName, propertyName, new() { ["name"] = newPropertyName });
+        LogPropertyChange(transaction, entry, GraphLogRecordType.RenameProperty, propertyName, new() { ["name"] = newPropertyName });
     }
 
     internal void AlterTableConnectionChange(
@@ -2796,7 +2804,15 @@ public class BogDatabase : IDisposable
     {
         long graphPosition = graphStart;
         bool changedCatalog = false;
-        long previousCatalogPosition = graphStart;
+        var unidentified = new List<GraphLogRecord>();
+        CatalogModel? upcoming = null;
+        Dictionary<uint, string>? renamed = null;
+
+        static CatalogModel ReadCatalog(CatalogSnapshotWALRecord record)
+        {
+            using var reader = new BinaryReader(new MemoryStream(record.Catalog));
+            return CatalogModel.Deserialize(reader);
+        }
         int start = 0;
         CatalogSnapshotWALRecord? snapshot = null;
         for (int i = 0; i < replayedWalRecords.Count; i++)
@@ -2813,9 +2829,35 @@ public class BogDatabase : IDisposable
             CatalogModel? final = null;
             if (snapshot != null)
             {
-                using var reader = new BinaryReader(new MemoryStream(snapshot.Catalog));
-                final = CatalogModel.Deserialize(reader);
-                AlignCheckpointTables(path, previousCatalogPosition, graphPosition, commit.GraphLogCommittedOffset, catalog, final, nodeTables, relTables);
+                final = upcoming ?? ReadCatalog(snapshot);
+                AlignCheckpointTables(path, unidentified, graphPosition, commit.GraphLogCommittedOffset, catalog, final, nodeTables, relTables);
+            }
+            else if (commit.GraphLogCommittedOffset > graphPosition)
+            {
+                if (renamed == null)
+                {
+                    // A schemaless table can also emit WAL ID zero. Use identity-based
+                    // routing only when the next catalog confirms a checkpoint table moved.
+                    renamed = new();
+                    for (int j = i + 1; j < replayedWalRecords.Count; j++)
+                    {
+                        if (replayedWalRecords[j] is not CatalogSnapshotWALRecord nextCatalog) continue;
+                        upcoming = ReadCatalog(nextCatalog);
+                        var destinations = upcoming.GetTablesForRecovery().ToDictionary(entry => entry.TableID);
+                        foreach (var entry in catalog.GetTablesForRecovery())
+                            if (entry.TableID <= uint.MaxValue && destinations.TryGetValue(entry.TableID, out var destination) &&
+                                !entry.Name.Equals(destination.Name, StringComparison.OrdinalIgnoreCase))
+                                renamed[(uint)entry.TableID] = entry.Name;
+                        break;
+                    }
+                }
+                if (upcoming != null)
+                {
+                    var changes = replayedWalRecords.Skip(start).Take(i - start).ToArray();
+                    if (!changes.Any(change => change is CreateCatalogEntryWALRecord or DropCatalogEntryWALRecord))
+                        graphPosition = ReplayDataCommit(path, graphPosition, commit.GraphLogCommittedOffset, changes,
+                            catalog, renamed, nodeTables, relTables, unidentified);
+                }
             }
             for (int j = start; j <= i; j++)
             {
@@ -2851,7 +2893,9 @@ public class BogDatabase : IDisposable
                     }
                 }
                 catalog = final;
-                previousCatalogPosition = graphPosition;
+                unidentified.Clear();
+                renamed = null;
+                upcoming = null;
                 changedCatalog = true;
             }
             start = i + 1;
@@ -2860,10 +2904,50 @@ public class BogDatabase : IDisposable
         return changedCatalog || graphPosition > graphStart;
     }
 
+    // Older writers could omit rolled-back table renames from the WAL. The row WAL still
+    // identifies the table by OID, even when a later rename reuses the same physical name.
+    private static long ReplayDataCommit(string path, long start, long end, WALRecordBase[] changes, CatalogModel catalog,
+        Dictionary<uint, string> renamed, Dictionary<string, NodeTableData> nodes, Dictionary<string, RelTableData> rels, List<GraphLogRecord> unidentified)
+    {
+        var inserts = new Queue<TableInsertionWALRecord>(changes.OfType<TableInsertionWALRecord>().Where(row => row.GraphWriteLimit > 0));
+        var tableIds = changes.Select(change => change switch
+        {
+            TableInsertionWALRecord insert => (uint?)insert.TableId,
+            NodeUpdateWALRecord update => update.TableId,
+            NodeDeletionWALRecord delete => delete.TableId,
+            RelUpdateWALRecord update => update.TableId,
+            RelDeletionWALRecord delete => delete.TableId,
+            _ => null
+        }).OfType<uint>().Distinct().ToArray();
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        return GraphLogReader.ReadRange(path, start, end, (record, begin, finish) =>
+        {
+            uint? id = tableIds.Length == 1 ? tableIds[0] : null;
+            while (inserts.TryPeek(out var insert) && insert.GraphWriteLimit <= finish)
+            {
+                inserts.Dequeue();
+                if (insert.GraphWriteLimit > begin) id = insert.TableId;
+            }
+            if (record.Type is GraphLogRecordType.RenameTable or GraphLogRecordType.AddProperty
+                or GraphLogRecordType.DropProperty or GraphLogRecordType.RenameProperty)
+            {
+                GraphLogReader.ApplyRecord(record, nodes, rels, catalog);
+                return;
+            }
+            if (id.HasValue && renamed.TryGetValue(id.Value, out var checkpointName))
+                names[record.TableName] = checkpointName;
+            if (names.TryGetValue(record.TableName, out var name))
+                record = record with { TableName = name };
+            else if (!catalog.ContainsTable(null, record.TableName))
+                unidentified.Add(record);
+            GraphLogFormat.Apply(record, nodes, rels);
+        });
+    }
+
     // Non-transactional DDL survives a rollback in memory even when rollback removes its log records.
     // Identify surviving checkpoint rows by OID. Undo the logged renames on paper to find the names
     // those rows had immediately before this transaction, then replay its graph writes in order.
-    private static void AlignCheckpointTables(string path, long previousCatalogPosition, long start, long end, CatalogModel previous, CatalogModel final,
+    private static void AlignCheckpointTables(string path, List<GraphLogRecord> unidentified, long start, long end, CatalogModel previous, CatalogModel final,
         Dictionary<string, NodeTableData> nodes, Dictionary<string, RelTableData> rels)
     {
         var oldTables = previous.GetTablesForRecovery().ToDictionary(e => e.TableID);
@@ -2897,15 +2981,9 @@ public class BogDatabase : IDisposable
 
         // Older writers could commit DML under the new name before logging any catalog snapshot.
         // Replay those operations onto the original rows, including deletes with no standalone row image.
-        if (previousCatalogPosition < start)
-        {
-            var newlyNamed = origins.Keys.Where(name => !previous.ContainsTable(null, name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (newlyNamed.Count > 0)
-                GraphLogReader.ReadRange(path, previousCatalogPosition, start, record =>
-                {
-                    if (newlyNamed.Contains(record.TableName)) GraphLogFormat.Apply(record, nodes, rels);
-                });
-        }
+        foreach (var record in unidentified)
+            if (origins.ContainsKey(record.TableName) && !previous.ContainsTable(null, record.TableName))
+                GraphLogFormat.Apply(record, nodes, rels);
     }
 
     private static long GetMaxCommittedGraphLogOffset(IReadOnlyList<WALRecordBase> replayedWalRecords)
@@ -3113,7 +3191,20 @@ public class BogDatabase : IDisposable
         ArgumentNullException.ThrowIfNull(transaction);
 
         GraphLog.Truncate(transaction.RecoveryGraphLogOffset);
-        StorageManager.GetWAL().Truncate(transaction.RecoveryWalOffset);
+        var wal = StorageManager.GetWAL();
+        wal.Truncate(transaction.RecoveryWalOffset);
+
+        // Property DDL changes existing rows immediately. Publish just its surviving
+        // transforms and catalog together, without any of the rolled-back DML.
+        if (transaction.PropertyChanges is { Count: > 0 } changes)
+        {
+            wal.LogBeginTransaction();
+            foreach (var (id, record) in changes)
+                if (Catalog.GetTableCatalogEntryByOID(id) is { } table)
+                    GraphLog.AppendSchemaChange(record.Type, table.Name, (string)record.Id, record.Properties);
+            wal.LogCatalogSnapshot(Catalog.SerializeToBytes());
+            wal.LogAndFlushCommit(transaction, checked((long)GraphLog.GetFileSize()));
+        }
     }
 
     private static CatalogModel? LoadCatalog(string databasePath)

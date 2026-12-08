@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -9,6 +10,30 @@ namespace BogDb.Core.Storage;
 /// without volfs lookup, the /dev/fd root identifies the retained directory descriptor.</summary>
 public static class DatabaseFiles
 {
+    // Darwin can duplicate a bare /dev/fd/N through System.IO. For BogDB reopens
+    // retain the directory too, so each caller acquires its own description and flock.
+    private static readonly ConcurrentDictionary<int, WeakReference<DescriptorFileStream>> PublishedHandles = new();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AttributeList
+    {
+        public ushort Count, Reserved;
+        public uint Common, Volume, Directory, File, Fork;
+    }
+
+    [DllImport("libc", EntryPoint = "fgetattrlist", SetLastError = true)]
+    private static extern int GetAttributes(SafeFileHandle file, ref AttributeList attributes, [Out] byte[] result, nuint size, uint options);
+
+    private static string GetLeafName(SafeFileHandle file)
+    {
+        var attributes = new AttributeList { Count = 5, Common = 1 }; // ATTR_CMN_NAME
+        var result = new byte[1036];
+        if (GetAttributes(file, ref attributes, result, (nuint)result.Length, 0) != 0) throw Error("open file name");
+        int start = 4 + BitConverter.ToInt32(result, 4); // attrreference_t offset from its own address
+        int length = BitConverter.ToInt32(result, 8);
+        return System.Text.Encoding.UTF8.GetString(result, start, length - 1);
+    }
+
     private static bool Relative(string path, out int fd, out string name)
     {
         fd = -1;
@@ -28,6 +53,8 @@ public static class DatabaseFiles
     private static extern int OpenAt(int fd, string path, int flags, int mode);
     [DllImport("libSystem.B.dylib", EntryPoint = "__fcntl", SetLastError = true)]
     private static extern int GetFilePath(SafeFileHandle fd, int command, [Out] byte[] path);
+    [DllImport("libSystem.B.dylib", EntryPoint = "__fcntl", SetLastError = true)]
+    private static extern int DuplicateCloseOnExec(SafeFileHandle fd, int command, int minimum);
     [DllImport("libc", EntryPoint = "mkdirat", SetLastError = true)]
     private static extern int MkdirAt(int fd, string path, int mode);
     [DllImport("libc", EntryPoint = "renameat", SetLastError = true)]
@@ -43,8 +70,20 @@ public static class DatabaseFiles
     public static FileStream Open(string path, FileMode mode, FileAccess access, FileShare share,
         int bufferSize = 4096, FileOptions options = FileOptions.None)
     {
-        if (!Relative(path, out var fd, out var name) || name == ".")
+        if (!Relative(path, out var fd, out var name))
             return new FileStream(path, mode, access, share, bufferSize, options);
+        if (name == ".")
+        {
+            if (PublishedHandles.TryGetValue(fd, out var weak) && weak.TryGetTarget(out var published))
+                return published.Reopen(mode, access, share, bufferSize, options);
+            return new FileStream(path, mode, access, share, bufferSize, options);
+        }
+        return OpenRelative(path, fd, name, mode, access, share, bufferSize, options);
+    }
+
+    private static FileStream OpenRelative(string path, int fd, string name, FileMode mode, FileAccess access,
+        FileShare share, int bufferSize, FileOptions options, SafeFileHandle? expected = null)
+    {
         const int create = 0x200, exclusive = 0x800, truncate = 0x400, closeOnExec = 0x1000000;
         const int sharedLock = 0x10, exclusiveLock = 0x20, nonBlocking = 0x4;
         const FileOptions supported = FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.WriteThrough |
@@ -86,6 +125,8 @@ public static class DatabaseFiles
             parent = new SafeFileHandle(directory, ownsHandle: true);
             fd = directory;
             name = Path.GetFileName(name);
+            // Verify the object before a destructive reopen if the leaf was renamed again.
+            if (expected != null) flags &= ~(create | truncate);
             int opened = OpenAt(fd, name, flags | nonBlocking | ((int)access - 1), 0x1b6); // 0666, filtered by umask
             if (opened < 0)
             {
@@ -99,22 +140,19 @@ public static class DatabaseFiles
                 throw Error(path);
             }
             using var handle = new SafeFileHandle(opened, ownsHandle: true);
+            if (expected != null)
+            {
+                if (!DatabaseLockManager.SameFile(expected, handle)) throw new IOException("The open file has moved.");
+                if (mode == FileMode.CreateNew) throw new IOException("The file already exists.");
+                if (mode is FileMode.Create or FileMode.Truncate) RandomAccess.SetLength(handle, 0);
+            }
             // /dev/fd duplicates the pinned file. The path-based constructor configures
             // the managed I/O strategy and enforces the original append boundary.
             string descriptorPath = $"/dev/fd/{opened}";
             var streamMode = mode == FileMode.Append ? FileMode.Append : FileMode.Open;
             var streamOptions = options & (FileOptions.Asynchronous | FileOptions.RandomAccess | FileOptions.SequentialScan);
-            // Reopening /dev/fd/N duplicates the open file description, including its flock.
-            // Publish a filesystem pathname so callers get an independent open.
-            string? resolved = ResolveFileName(handle);
-            string filePath = resolved ?? $"/dev/fd/{directory}/{name}";
-            bool deleteOnClose = options.HasFlag(FileOptions.DeleteOnClose);
-            if (resolved != null && !deleteOnClose)
-            {
-                parent.Dispose();
-                parent = null;
-            }
-            return new DescriptorFileStream(descriptorPath, filePath, streamMode, access, share, bufferSize, streamOptions, parent, deleteOnClose, name);
+            return new DescriptorFileStream(descriptorPath, streamMode, access, share, bufferSize, streamOptions,
+                parent, options.HasFlag(FileOptions.DeleteOnClose), name);
         }
         catch
         {
@@ -137,12 +175,14 @@ public static class DatabaseFiles
         private readonly string _name;
         private readonly bool _deleteOnClose;
         private string _filePath;
+        private readonly object _gate = new();
+        private SafeFileHandle? _publishedHandle;
 
-        internal DescriptorFileStream(string path, string filePath, FileMode mode, FileAccess access, FileShare share, int bufferSize,
+        internal DescriptorFileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize,
             FileOptions options, SafeFileHandle? directory, bool deleteOnClose, string name) : base(path, mode, access, share, bufferSize, options)
         {
             _file = SafeFileHandle;
-            _filePath = filePath;
+            _filePath = ResolveFileName(_file) ?? $"/dev/fd/{_file.DangerousGetHandle()}";
             _directory = directory;
             _deleteOnClose = deleteOnClose;
             _name = name;
@@ -155,16 +195,72 @@ public static class DatabaseFiles
                 // Resolve again while open so a renamed directory or file still names the pinned object.
                 try
                 {
-                    if (!_file.IsClosed && ResolveFileName(_file) is { } current) _filePath = current;
+                    if (!_file.IsClosed)
+                    {
+                        if (ResolveFileName(_file) is { } current) return _filePath = current;
+                        lock (_gate)
+                        {
+                            if (_directory == null) return _filePath;
+                            if (_publishedHandle == null)
+                            {
+                                _publishedHandle = OpenNameHandle();
+                                int fd = _publishedHandle.DangerousGetHandle().ToInt32();
+                                PublishedHandles[fd] = new(this);
+                            }
+                            return _filePath = $"/dev/fd/{_publishedHandle.DangerousGetHandle()}";
+                        }
+                    }
                 }
                 catch (ObjectDisposedException) { } // Dispose may race the SafeHandle call.
                 return _filePath;
             }
         }
 
+        // A standard FileStream opening /dev/fd/N duplicates N's open description.
+        // Publish a separate description so its flock and position cannot change the
+        // original stream's. Match the current filesystem permissions for ordinary I/O.
+        private SafeFileHandle OpenNameHandle()
+        {
+            int parent = _directory!.DangerousGetHandle().ToInt32();
+            string leaf = GetLeafName(_file);
+            foreach (int access in new[] { 2, 0, 1 }) // O_RDWR, O_RDONLY, O_WRONLY
+            {
+                int fd = OpenAt(parent, leaf, access | 0x1000000 | 4, 0);
+                if (fd < 0) continue;
+                var handle = new SafeFileHandle(fd, true);
+                if (DatabaseLockManager.SameFile(_file, handle)) return handle;
+                handle.Dispose();
+                break;
+            }
+            // Still expose the pinned object if it was unlinked or moved out of its parent.
+            int duplicate = DuplicateCloseOnExec(_file, 67, 0); // F_DUPFD_CLOEXEC
+            if (duplicate < 0) throw Error(leaf);
+            return new SafeFileHandle(duplicate, true);
+        }
+
+        internal FileStream Reopen(FileMode mode, FileAccess access, FileShare share, int bufferSize, FileOptions options)
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_directory == null, this);
+                return OpenRelative(_filePath, _directory.DangerousGetHandle().ToInt32(), GetLeafName(_file),
+                    mode, access, share, bufferSize, options, _file);
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
-            var parent = Interlocked.Exchange(ref _directory, null);
+            SafeFileHandle? parent;
+            lock (_gate)
+            {
+                if (_publishedHandle != null)
+                {
+                    PublishedHandles.TryRemove(_publishedHandle.DangerousGetHandle().ToInt32(), out _);
+                    _publishedHandle.Dispose();
+                    _publishedHandle = null;
+                }
+                parent = Interlocked.Exchange(ref _directory, null);
+            }
             try
             {
                 if (_deleteOnClose && parent != null && !_file.IsClosed)

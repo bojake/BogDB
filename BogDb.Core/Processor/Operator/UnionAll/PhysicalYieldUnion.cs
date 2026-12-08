@@ -22,7 +22,8 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
         try
         {
             context.SchemaArmLimit -= leftCount;
-            Children[1].TryPrepareYieldSchema(context, rowLimit);
+            if (_rightColumns.Any(DynamicYieldExpression.IsSlot))
+                Children[1].TryPrepareYieldSchema(context, rowLimit);
             var right = new YieldProjection(_rightColumns, context);
             if (right.IsResolved) InferEmptyLeftSchema(right, context);
         }

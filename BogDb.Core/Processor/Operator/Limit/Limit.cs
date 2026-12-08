@@ -51,6 +51,14 @@ public sealed class Limit : PhysicalOperator
         return count == 0 || _child.TryPrepareYieldSchema(context, count);
     }
 
+    internal override Projection.PhysicalProjection.PreparedRow? ReadForDiscovery(ExecutionContext context, IReadOnlyCollection<string> required)
+    {
+        if (_currentYielded >= GetLimit(context)) return null;
+        var row = _child.ReadForDiscovery(context, required);
+        if (row != null) _currentYielded++;
+        return row;
+    }
+
     public override bool GetNextTuple(ExecutionContext context)
     {
         if (_currentYielded >= GetLimit(context))

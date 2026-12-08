@@ -309,6 +309,7 @@ public sealed class AlterTableEntryWALRecord : WALRecordBase
 /// </summary>
 public sealed class TableInsertionWALRecord : WALRecordBase
 {
+    internal long GraphWriteLimit { get; set; }
     public uint TableId { get; init; }
     public byte TableType { get; init; }  // 0 = NODE, 1 = REL
     public int NumRows { get; init; }

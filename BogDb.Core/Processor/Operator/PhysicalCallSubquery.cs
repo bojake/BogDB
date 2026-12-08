@@ -179,9 +179,9 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
         row = null;
         if (_outerExhausted) return null;
         if (_lastOuterInput != null) context.RestoreState(_lastOuterInput);
-        if (discovering && _outerChild is Projection.PhysicalProjection projection)
+        if (discovering)
         {
-            row = projection.ReadForDiscovery(context, _correlatedVariables);
+            row = _outerChild.ReadForDiscovery(context, _correlatedVariables);
             if (row != null) return _lastOuterInput = row.Preview;
         }
         else if (_outerChild.GetNextTuple(context))
@@ -298,13 +298,20 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
             context.InferredUnionSlots[key] = sourceArm;
         }
         if (!_fallbackSchemas.TryGetValue(key, out var schema))
-            _fallbackSchemas[key] = schema = new(exported, () => ResolveInferredNames(context, key));
+            _fallbackSchemas[key] = schema = new(() => exported, () => ResolveInferredNames(context, key));
+        if (context.InferredUnionSlots.GetValueOrDefault(key) == sourceArm)
+            exported.UnionWith(names);
+        // Use this invocation's own sparse fields while its arm supplies the names.
+        // If an earlier arm wins, its exported names replace them by position.
+        var rowSchema = new PositionalYieldSchema(
+            () => context.InferredUnionSlots.GetValueOrDefault(key) == sourceArm ? names : schema.Columns,
+            schema.ResolveNames);
         var ordinal = _outputColumnNames.ToList().IndexOf(key);
         foreach (var row in rows)
         {
             var cells = row.CurrentProjectionRow!;
             var fields = (IReadOnlyDictionary<string, object?>)cells[ordinal];
-            cells[ordinal] = new PositionalYieldRow(schema, names.Select(name => fields.GetValueOrDefault(name)).ToArray());
+            cells[ordinal] = new PositionalYieldRow(rowSchema, names.Select(name => fields.GetValueOrDefault(name)).ToArray());
         }
     }
 
@@ -324,16 +331,16 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
             {
                 var invocation = CreateInvocation(context, input, projected);
                 _pendingInvocations.Enqueue(invocation);
-                invocation.Context.SchemaArmLimit = context.InferredUnionSlots[key];
+                invocation.Context.SchemaArmLimit = context.InferredUnionSlots[key] + 1;
                 invocation.Context.RequestedYieldWidths = ExportedWildcards.Select(slot => slot.VariableName)
-                    .Where(context.InferredUnionSlots.ContainsKey).ToDictionary(name => name, name => context.YieldColumns[name].Count);
+                    .Where(context.InferredUnionSlots.ContainsKey).ToDictionary(name => name, name => _invocationWidths[name].Width);
                 invocation.Plan.TryPrepareYieldSchema(invocation.Context, ulong.MaxValue);
                 invocation.Context.RequestedYieldWidths = null;
                 foreach (var slot in ExportedWildcards)
                 {
                     var name = slot.VariableName;
                     int sourceArm = invocation.Context.InferredUnionSlots.GetValueOrDefault(name);
-                    if (context.InferredUnionSlots.TryGetValue(name, out int currentArm) && sourceArm < currentArm &&
+                    if (context.InferredUnionSlots.TryGetValue(name, out int currentArm) && sourceArm <= currentArm &&
                         invocation.Context.YieldColumns.TryGetValue(name, out var fields))
                         ExportYieldColumns(context, slot, fields, sourceArm, []);
                 }

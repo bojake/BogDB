@@ -870,6 +870,65 @@ public sealed class CypherBindingRegressionTests : IDisposable
         Assert.Equal(limited ? 1L : 3L, Assert.Single(Run("RETURN currval('q')")).GetInt64(0));
     }
 
+    [Theory]
+    [InlineData("[1,2,3]")]
+    [InlineData("[2,1,3]")]
+    public void EmptyFirstArmPreservesSparseMiddleArmFields(string order)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        _db.FunctionRegistry.Register(new FunctionRows("sparse", args => new() { [Equals(args[0], 1L) ? "a" : "b"] = args[0] }));
+        string query = $"UNWIND {order} AS k CALL {{ WITH k AS p WHERE p=0 CALL one() YIELD * RETURN * " +
+            "UNION ALL WITH k AS arg WHERE arg<3 CALL sparse(arg) YIELD * RETURN * UNION ALL RETURN 42 AS z,99 AS filler } ";
+        var rows = Run(query + "RETURN k,p,a,b ORDER BY k,p");
+        Assert.Equal(new object?[] { 1L, 99L, null, null }, rows.Take(4).Select(row => row.GetValue(2)));
+        Assert.Equal(new object?[] { null, null, 2L, 99L }, rows.Take(4).Select(row => row.GetValue(3)));
+        Assert.Contains("a", Run(query + "RETURN *").ColumnNames);
+        Assert.Contains("b", Run(query + "RETURN *").ColumnNames);
+    }
+
+    [Fact]
+    public void WildcardImportsPreserveSequenceOrderAcrossColumns()
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run("CREATE SEQUENCE q START 1");
+        var rows = Run("UNWIND [1,2,3] AS k WITH k,nextval('q') AS a,nextval('q') AS b " +
+            "CALL { WITH k AS arg,b AS b2 WHERE arg=3 CALL one() YIELD * RETURN * " +
+            "UNION ALL RETURN 42 AS x,40 AS b2,99 AS filler } RETURN v,k,a,b");
+        Assert.Equal(new long[] { 1,3,5,5 }, rows.Select(row => row.GetInt64(2)));
+        Assert.Equal(new long[] { 2,4,6,6 }, rows.Select(row => row.GetInt64(3)));
+    }
+
+    [Theory]
+    [InlineData("WHERE k > 0")]
+    [InlineData("LIMIT 3")]
+    [InlineData("SKIP 0")]
+    [InlineData("WITH k,issued + 1 AS adjusted")]
+    [InlineData("WITH k + 0 AS k,issued + 1 AS adjusted")]
+    public void OuterModifiersDeferUnusedSequenceValues(string modifier)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run("CREATE SEQUENCE q START 1 MAXVALUE 1");
+        var rows = Run($"UNWIND [1,2,3] AS k WITH k,nextval('q') AS issued {modifier} " +
+            "CALL { WITH k AS arg WHERE arg=3 CALL one() YIELD * RETURN * " +
+            "UNION ALL RETURN 42 AS x,99 AS filler } WITH * LIMIT 1 RETURN *");
+        Assert.Equal(modifier.StartsWith("WITH") ? 2L : 1L, Assert.Single(rows).GetInt64(1));
+        Assert.Equal(1L, Assert.Single(Run("RETURN currval('q')")).GetInt64(0));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BoundedWildcardFiltersObserveSequenceAfterProjection(bool limit)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run("CREATE SEQUENCE q START 1");
+        var rows = Run("UNWIND [1,2] AS k CALL { WITH k AS arg WHERE arg=2 CALL one() YIELD * " +
+            "WITH *,nextval('q') AS n WHERE currval('q')=1 RETURN * LIMIT 2 " +
+            "UNION ALL RETURN 42 AS x,99 AS filler,7 AS n } " + (limit ? "WITH * LIMIT 1 RETURN v,n" : "RETURN v,n"));
+        Assert.Equal(limit ? new long[] { 7 } : [7,1,7], rows.Select(row => row.GetInt64(1)));
+        if (limit) Assert.False(_conn.Query("RETURN currval('q')").IsSuccess);
+    }
+
     [Fact]
     public void WildcardDiscoveryHonorsDistinctLimitInTheLeftArm()
     {

@@ -44,6 +44,9 @@ public abstract class PhysicalOperator
     // A terminal projection can discover names without evaluating its output expressions.
     internal virtual bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit) => false;
 
+    internal virtual Projection.PhysicalProjection.PreparedRow? ReadForDiscovery(ExecutionContext context, IReadOnlyCollection<string> required) =>
+        GetNextTuple(context) ? new(context.CaptureState(), null) : null;
+
     internal virtual int UnionArmCount => 1;
 
     public PhysicalOperator GetChild(int index) => Children[index];

@@ -175,6 +175,7 @@ public sealed class WALReplayer
             }
 
             PageUpdateWALRecord? lastGraphPage = null;
+            TableInsertionWALRecord? pendingInsert = null;
             while (fs.Position < upToOffset && fs.Position < fs.Length)
             {
                 var record = WALRecordBase.Deserialize(reader);
@@ -182,7 +183,15 @@ public sealed class WALReplayer
                 if (record is PageUpdateWALRecord pageUpdate)
                 {
                     if (GetWalFileName(pageUpdate.FilePath) == "graph-log.bin")
+                    {
                         lastGraphPage = pageUpdate;
+                        if (pendingInsert != null)
+                        {
+                            // The first touched page gives a position inside this insertion's graph record.
+                            pendingInsert.GraphWriteLimit = GraphPageLimit(pageUpdate);
+                            pendingInsert = null;
+                        }
+                    }
                     if (applyPhysicalPageUpdates)
                     {
                         ApplyPhysicalPageUpdate(pageUpdate);
@@ -190,13 +199,12 @@ public sealed class WALReplayer
                 }
                 else
                 {
+                    pendingInsert = record as TableInsertionWALRecord;
                     if (record is CreateCatalogEntryWALRecord or DropCatalogEntryWALRecord && lastGraphPage != null)
                     {
                         // Page images are zero-padded. Every graph record starts with a nonzero
                         // type, so this includes the final record even if its payload ends in zeros.
-                        var page = lastGraphPage.PageData;
-                        record.PriorGraphWriteLimit = checked((long)lastGraphPage.PageIdx * page.Length +
-                            page.AsSpan().LastIndexOfAnyExcept((byte)0) + 1);
+                        record.PriorGraphWriteLimit = GraphPageLimit(lastGraphPage);
                     }
                     records.Add(record);
                 }
@@ -213,6 +221,9 @@ public sealed class WALReplayer
 
         return records;
     }
+
+    private static long GraphPageLimit(PageUpdateWALRecord page) =>
+        checked((long)page.PageIdx * page.PageData.Length + page.PageData.AsSpan().LastIndexOfAnyExcept((byte)0) + 1);
 
     // WAL paths use the separators of the machine that wrote the page image.
     private static string GetWalFileName(string path) =>

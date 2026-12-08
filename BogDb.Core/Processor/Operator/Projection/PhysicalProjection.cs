@@ -43,35 +43,70 @@ public sealed class PhysicalProjection : PhysicalOperator
 
     // Discovery needs imports and inexpensive comparison keys. Keep the original input for
     // every other expression so resuming the row evaluates it once, in its original scope.
-    internal PreparedRow? ReadForDiscovery(ExecutionContext context, IReadOnlyCollection<string> required)
+    internal override PreparedRow? ReadForDiscovery(ExecutionContext context, IReadOnlyCollection<string> required)
     {
-        if (!ReadInput(context)) return null;
-        var input = context.CaptureState();
+        var dependencies = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in _projectionItems)
+            if (required.Contains(item.ColumnName))
+                Planner.Planner.CollectReferencedVariables(item.Expression, dependencies, null);
+
+        var input = _preparedInput == null ? Children[0].ReadForDiscovery(context, dependencies) :
+            ReadInput(context) ? new PreparedRow(context.CaptureState(), null) : null;
+        if (input == null) return null;
+
+        // If a required import reads external state, evaluate its whole row in normal
+        // projection order. Later invocations must see all earlier sequence advances.
+        if (_projectionItems.Any(item => required.Contains(item.ColumnName) && ReadsExternalState(item.Expression, context)))
+        {
+            context.RestoreState(input.Complete());
+            var complete = new object?[_projectionItems.Count];
+            for (int i = 0; i < complete.Length; i++) complete[i] = EvaluateItem(i, context);
+            BindRow(context, complete);
+            return new(context.CaptureState(), null);
+        }
+
         var values = new object?[_projectionItems.Count];
         var deferred = new List<int>();
+        var deferredNames = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < values.Length; i++)
         {
             var item = _projectionItems[i];
             if (required.Contains(item.ColumnName) || item.Expression is LiteralExpression ||
-                item.Expression is VariableExpression and not DynamicYieldField)
+                item.Expression is VariableExpression variable and not DynamicYieldField && !input.IsDeferred(variable.VariableName))
                 values[i] = EvaluateItem(i, context);
             else
+            {
                 deferred.Add(i);
+                deferredNames.Add(item.ColumnName);
+            }
         }
         BindRow(context, values);
         var preview = context.CaptureState();
-        return new PreparedRow(preview, deferred.Count == 0 ? null : () =>
+        return new PreparedRow(preview, deferred.Count == 0 && !input.HasPendingValues ? null : () =>
         {
-            context.RestoreState(input);
+            context.RestoreState(input.Complete());
             foreach (int i in deferred) values[i] = EvaluateItem(i, context);
             BindRow(context, values);
             return context.CaptureState();
-        });
+        }, deferredNames);
     }
 
-    internal sealed class PreparedRow(ExecutionState preview, Func<ExecutionState>? finish)
+    internal static bool ReadsExternalState(Expression expression, ExecutionContext context) => expression switch
+    {
+        LiteralExpression or VariableExpression or PropertyExpression or NodeExpression or BoundParameterExpression => false,
+        BoundComparisonExpression comparison => ReadsExternalState(comparison.Left, context) || ReadsExternalState(comparison.Right, context),
+        BoundBooleanExpression boolean => ReadsExternalState(boolean.Left, context) || boolean.Right != null && ReadsExternalState(boolean.Right, context),
+        BoundFunctionExpression { FunctionName: "+" or "-" or "*" or "/" or "%" or "^" } arithmetic =>
+            context.Database?.ScalarFunctionRegistry.Contains(arithmetic.FunctionName) == true ||
+            arithmetic.Arguments.Any(arg => ReadsExternalState(arg, context)),
+        _ => true // Scalar functions and subqueries may observe state outside the row.
+    };
+
+    internal sealed class PreparedRow(ExecutionState preview, Func<ExecutionState>? finish, IReadOnlySet<string>? deferred = null)
     {
         internal ExecutionState Preview => preview;
+        internal bool HasPendingValues => finish != null;
+        internal bool IsDeferred(string name) => deferred?.Contains(name) == true;
         private ExecutionState? _completed;
         internal ExecutionState Complete() => _completed ??= finish?.Invoke() ?? preview;
     }
