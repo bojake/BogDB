@@ -174,12 +174,15 @@ public sealed class WALReplayer
                 return records;
             }
 
+            PageUpdateWALRecord? lastGraphPage = null;
             while (fs.Position < upToOffset && fs.Position < fs.Length)
             {
                 var record = WALRecordBase.Deserialize(reader);
                 record.EndOffset = fs.Position;
                 if (record is PageUpdateWALRecord pageUpdate)
                 {
+                    if (Path.GetFileName(pageUpdate.FilePath) == "graph-log.bin")
+                        lastGraphPage = pageUpdate;
                     if (applyPhysicalPageUpdates)
                     {
                         ApplyPhysicalPageUpdate(pageUpdate);
@@ -187,6 +190,14 @@ public sealed class WALReplayer
                 }
                 else
                 {
+                    if (record is CreateCatalogEntryWALRecord or DropCatalogEntryWALRecord && lastGraphPage != null)
+                    {
+                        // Page images are zero-padded. Every graph record starts with a nonzero
+                        // type, so this includes the final record even if its payload ends in zeros.
+                        var page = lastGraphPage.PageData;
+                        record.PriorGraphWriteLimit = checked((long)lastGraphPage.PageIdx * page.Length +
+                            page.AsSpan().LastIndexOfAnyExcept((byte)0) + 1);
+                    }
                     records.Add(record);
                 }
             }
@@ -436,17 +447,8 @@ public sealed class WALReplayer
         Main.BogDatabase database,
         Main.BogConnection connection)
     {
-        // Deserialize the catalog entry and create the table
         if (record.SerializedEntry.Length > 0)
-        {
-            using var ms = new MemoryStream(record.SerializedEntry);
-            using var br = new BinaryReader(ms);
-            var entry = Catalog.CatalogEntry.Deserialize(br);
-            if (entry != null)
-            {
-                database.ReplayCreateTable(entry);
-            }
-        }
+            database.ReplayCreateTable(record.ReadEntry());
     }
 
     private static void ReplayDropCatalogEntry(

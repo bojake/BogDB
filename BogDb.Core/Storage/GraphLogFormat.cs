@@ -171,7 +171,17 @@ internal static class GraphLogFormat
         {
             case GraphLogRecordType.RenameTable:
                 if (nodeTables.Remove(record.TableName, out var renamedNode))
-                    nodeTables[(string)record.Id] = renamedNode;
+                {
+                    string newName = (string)record.Id;
+                    nodeTables[newName] = renamedNode;
+                    foreach (var table in relTables.Values)
+                    {
+                        bool from = string.Equals(table.FromTableName, record.TableName, StringComparison.OrdinalIgnoreCase);
+                        bool to = string.Equals(table.ToTableName, record.TableName, StringComparison.OrdinalIgnoreCase);
+                        if (from || to)
+                            table.SetEndpointTables(from ? newName : table.FromTableName, to ? newName : table.ToTableName);
+                    }
+                }
                 if (relTables.Remove(record.TableName, out var renamedRel))
                     relTables[(string)record.Id] = renamedRel;
                 break;

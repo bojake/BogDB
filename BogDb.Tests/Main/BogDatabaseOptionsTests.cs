@@ -9,6 +9,7 @@ using BogDb.Core.Catalog;
 using BogDb.Core.Common;
 using BogDb.Core.Main;
 using BogDb.Core.Storage;
+using BogDb.Core.Storage.Table;
 using BogDb.Core.Transaction;
 using Xunit;
 
@@ -544,6 +545,10 @@ public sealed class BogDatabaseOptionsTests
             SeedRecoveryDatabase(live, 11);
             SeedRecoveryDatabase(backup, 22);
             using var checkpointWriter = concurrentRename ? BogDatabase.Open(live) : null;
+            // This historical format needs the separate catalog. The FIFO pauses
+            // the reader between loading the graph and selecting its catalog.
+            using (var seed = BogDatabase.Open(live, new BogDatabaseOptions().WithReadOnly()))
+                ColumnarTableSerializer.WriteSnapshot(Path.Combine(live, "graph-data.bin"), seed.NodeTables, seed.RelTables);
             var catalog = Path.Combine(live, "catalog.bin");
             var bytes = File.ReadAllBytes(catalog);
             File.Delete(catalog);
@@ -602,6 +607,8 @@ public sealed class BogDatabaseOptionsTests
     }
 
     [Theory]
+    [InlineData("graph-data.bin.tmp", "CREATE NODE TABLE Q(id INT64, PRIMARY KEY(id))", "MATCH (q:Q) RETURN count(*)", 0L)]
+    [InlineData("graph-data.bin.tmp", "CREATE REL TABLE RR(FROM P TO P)", "MATCH ()-[r:RR]->() RETURN count(*)", 0L)]
     [InlineData("catalog.bin.tmp", "ALTER TABLE P ADD age INT64 DEFAULT 42", "MATCH (p:P) RETURN p.age", 42L)]
     [InlineData("graph-data.bin.tmp", "ALTER TABLE P RENAME TO Human", "MATCH (p:Human) RETURN p.id", 11L)]
     public async Task CommittedAlterSurvivesInterruptedCheckpoint(string blockedFile, string alter, string query, long expected)
@@ -627,6 +634,138 @@ public sealed class BogDatabaseOptionsTests
             using var replacement = BogDatabase.Open(live);
             using var reader = new BogConnection(replacement);
             Assert.Equal(22L, Assert.Single(reader.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void UnreadableCheckpointCannotBeReopenedOrOverwritten()
+    {
+        var path = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            SeedRecoveryDatabase(path, 11);
+            var graph = Path.Combine(path, "graph-data.bin");
+            var damaged = File.ReadAllBytes(graph)[..^1];
+            File.WriteAllBytes(graph, damaged);
+            foreach (bool readOnly in new[] { true, false })
+            {
+                Assert.Throws<InvalidDataException>(() =>
+                {
+                    using var db = BogDatabase.Open(path, new BogDatabaseOptions().WithReadOnly(readOnly));
+                });
+                Assert.Equal(damaged, File.ReadAllBytes(graph));
+            }
+        }
+        finally { Directory.Delete(path, true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CombinedCheckpointLoadsWithoutReadingDamagedStandaloneCatalog(bool readOnly)
+    {
+        var path = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            SeedRecoveryDatabase(path, 11);
+            File.WriteAllBytes(Path.Combine(path, "catalog.bin"), []);
+            using var db = BogDatabase.Open(path, new BogDatabaseOptions().WithReadOnly(readOnly));
+            using var conn = new BogConnection(db);
+            Assert.Equal(11L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+        }
+        finally { Directory.Delete(path, true); }
+    }
+
+    [Fact]
+    public async Task LegacyRelationshipValueEndingInFooterMagicOpensReadOnly()
+    {
+        var path = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            const string payload = "abcdefghijklmnopBGID";
+            using (var db = BogDatabase.Open(path))
+            using (var conn = new BogConnection(db))
+            {
+                Assert.True(conn.Query("CREATE NODE TABLE Person(id INT64, name STRING, PRIMARY KEY(id))").IsSuccess);
+                Assert.True(conn.Query("CREATE REL TABLE R(FROM Person TO Person, s STRING)").IsSuccess);
+                Assert.True(conn.Query("CREATE (:Person {id:1, name:'one'})").IsSuccess);
+                Assert.True(conn.Query($"MATCH (p:Person) CREATE (p)-[:R {{s:'{payload}'}}]->(p)").IsSuccess);
+            }
+            var graph = Path.Combine(path, "graph-data.bin");
+            using (var db = BogDatabase.Open(path, new BogDatabaseOptions().WithReadOnly()))
+                ColumnarTableSerializer.WriteSnapshot(graph, db.NodeTables, db.RelTables);
+            Assert.EndsWith(payload, System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(graph)));
+            var resultPath = Path.Combine(path, "result.json");
+            using var reader = StartProcessHost("readonly-query", path, resultPath, "true");
+            await WaitForExitAsync(reader, 10000);
+            Assert.True(reader.ExitCode == 0, await reader.StandardError.ReadToEndAsync());
+            Assert.Contains("one", File.ReadAllText(resultPath));
+            using var reopened = BogDatabase.Open(path, new BogDatabaseOptions().WithReadOnly());
+            using var query = new BogConnection(reopened);
+            Assert.Equal(payload, Assert.Single(query.Query("MATCH ()-[r:R]->() RETURN r.s")).GetString(0));
+        }
+        finally { Directory.Delete(path, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecreatingATableRecoversOnlyItsNewRows(bool explicitTransaction)
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var path = Path.Combine(root, "db");
+        try
+        {
+            SeedRecoveryDatabase(path, 11);
+            string[] changes = ["CREATE (:P {id:12})", "DROP TABLE P",
+                "CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))", "CREATE (:P {id:22})"];
+            if (explicitTransaction) changes = ["BEGIN TRANSACTION", .. changes, "COMMIT"];
+            using var child = StartProcessHost(["exit-after-alter", path, "graph-data.bin.tmp", .. changes]);
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            var archive = Path.Combine(root, "archive");
+            Directory.Move(path, archive);
+            Directory.Delete(Path.Combine(archive, "graph-data.bin.tmp"));
+            foreach (bool readOnly in new[] { true, false })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                using var conn = new BogConnection(db);
+                Assert.Equal(22L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task RenamedTableRecoveryUpdatesRelationshipEndpoints()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "db");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            using (var db = BogDatabase.Open(live))
+            using (var conn = new BogConnection(db))
+            {
+                Assert.True(conn.Query("CREATE REL TABLE R(FROM P TO P)").IsSuccess);
+                Assert.True(conn.Query("CREATE (:P {id:22})").IsSuccess);
+                Assert.True(conn.Query("MATCH (p:P {id:11}), (q:P {id:22}) CREATE (p)-[:R]->(q)").IsSuccess);
+            }
+            using var child = StartProcessHost("exit-after-alter", live, "graph-data.bin.tmp", "ALTER TABLE P RENAME TO Human");
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 99);
+            Directory.Delete(Path.Combine(archive, "graph-data.bin.tmp"));
+            foreach (bool readOnly in new[] { true, false })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                var shard = db.ExtractGraphNeighborhood("Human", 11L);
+                Assert.Equal(2, shard.Stats.NodeCount);
+                Assert.Equal(1, shard.Stats.EdgeCount);
+            }
         }
         finally { Directory.Delete(root, true); }
     }
@@ -679,6 +818,31 @@ public sealed class BogDatabaseOptionsTests
                 SeedRecoveryDatabase(backup, 22);
                 using (var db = BogDatabase.Open(live))
                 {
+                    var temporary = Path.Combine(db.StoragePath, "extension.tmp");
+                    await using (var file = DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.ReadWrite,
+                        FileShare.None, 4096, FileOptions.Asynchronous | FileOptions.DeleteOnClose))
+                    {
+                        Assert.True(file.IsAsync);
+                        await file.WriteAsync(new byte[] { 42 });
+                        file.Position = 0;
+                        var value = new byte[1];
+                        Assert.Equal(1, await file.ReadAsync(value));
+                        Assert.Equal(42, value[0]);
+                        Assert.True(File.Exists(Path.Combine(live, "extension.tmp")));
+                    }
+                    Assert.False(File.Exists(Path.Combine(live, "extension.tmp")));
+                    using (DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write,
+                        FileShare.Read, 4096, FileOptions.WriteThrough | FileOptions.DeleteOnClose)) { }
+                    Assert.False(DatabaseFiles.Exists(temporary));
+                    var options = FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough;
+                    await using (var file = DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, options))
+                        await file.WriteAsync(new byte[] { 17 });
+                    using (var file = DatabaseFiles.Open(temporary, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.RandomAccess))
+                        Assert.Equal(17, file.ReadByte());
+                    DatabaseFiles.Delete(temporary);
+                    Assert.Throws<PlatformNotSupportedException>(() =>
+                        DatabaseFiles.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, FileOptions.Encrypted));
+                    Assert.False(DatabaseFiles.Exists(temporary));
                     using var writer = new BogConnection(db);
                     Assert.True(writer.Query("CREATE (:P {id:12})").IsSuccess);
                     db.Checkpoint();

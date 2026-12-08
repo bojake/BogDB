@@ -2767,8 +2767,7 @@ public class BogDatabase : IDisposable
                 path = pin.StoragePath;
                 while (true)
                 {
-                    var catalog = LoadCatalog(path) ?? new CatalogModel();
-                    var (nodeTables, relTables, position) = LoadGraphData(path, ref catalog);
+                    var (catalog, nodeTables, relTables, position) = LoadGraphData(path);
                     if (effectiveOptions.ReadCommittedRecoveryState)
                     {
                         var generation = WAL.ReadGeneration(path);
@@ -2777,15 +2776,12 @@ public class BogDatabase : IDisposable
                         try
                         {
                             var records = new WALReplayer(path).ReadCommittedRecordsWithoutTruncation();
-                            var end = GetMaxCommittedGraphLogOffset(records);
-                            ApplyRecoveredCatalogRecords(ref catalog, nodeTables, relTables, records,
-                                sameGeneration ? position.WalOffset : 0);
-                            if (end > replayStart)
-                                GraphLogReader.ApplyLog(path, nodeTables, relTables, end, replayStart);
+                            ReplayCommittedChanges(path, ref catalog, nodeTables, relTables, records,
+                                sameGeneration ? position.WalOffset : 0, replayStart);
                         }
                         catch (Exception ex) when ((ex is IOException or InvalidDataException) &&
                             (generation != WAL.ReadGeneration(path) ||
-                             position.SnapshotId != ColumnarTableSerializer.CurrentSnapshotId(Path.Combine(path, GraphDataFileName))))
+                             !ColumnarTableSerializer.IsCurrentSnapshot(Path.Combine(path, GraphDataFileName), position.SnapshotId)))
                         {
                             continue;
                         }
@@ -2794,7 +2790,7 @@ public class BogDatabase : IDisposable
 
                     // WAL and graph-log retirement may race a read-only open. Retry on the
                     // same directory descriptor if a checkpoint replaced the base snapshot.
-                    if (position.SnapshotId != ColumnarTableSerializer.CurrentSnapshotId(Path.Combine(path, GraphDataFileName)))
+                    if (!ColumnarTableSerializer.IsCurrentSnapshot(Path.Combine(path, GraphDataFileName), position.SnapshotId))
                         continue;
                     BackfillRelTableMetadata(catalog, relTables);
                     database = new BogDatabase(openedPath, effectiveOptions, catalog, nodeTables, relTables, pin);
@@ -2823,18 +2819,11 @@ public class BogDatabase : IDisposable
             var replayedWalRecords = walReplayer.Replay();
             var shouldApplyGraphLog = ShouldApplyGraphLogFromRecords(path, replayedWalRecords);
             SanitizeGraphLogFromRecords(path, shouldApplyGraphLog, replayedWalRecords);
-            var catalog = LoadCatalog(path) ?? new CatalogModel();
-            var (nodeTables, relTables, position) = LoadGraphData(path, ref catalog);
+            var (catalog, nodeTables, relTables, position) = LoadGraphData(path);
             var replayStart = position.StartIn(path);
 
-            ApplyRecoveredCatalogRecords(ref catalog, nodeTables, relTables, replayedWalRecords,
-                position.Generation == WAL.ReadGeneration(path) ? position.WalOffset : 0);
-
-            bool replayedGraph = shouldApplyGraphLog && GetMaxCommittedGraphLogOffset(replayedWalRecords) > replayStart;
-            if (replayedGraph)
-            {
-                Storage.GraphLogReader.ApplyLog(path, nodeTables, relTables, long.MaxValue, replayStart);
-            }
+            bool replayedGraph = ReplayCommittedChanges(path, ref catalog, nodeTables, relTables, replayedWalRecords,
+                position.Generation == WAL.ReadGeneration(path) ? position.WalOffset : 0, replayStart);
             BackfillRelTableMetadata(catalog, relTables);
             var database = new BogDatabase(openedPath, effectiveOptions, catalog, nodeTables, relTables, lockManager);
             lockManager = null;
@@ -2850,15 +2839,21 @@ public class BogDatabase : IDisposable
         }
     }
 
-    private static void ApplyRecoveredCatalogRecords(
+    private static bool ReplayCommittedChanges(string path,
         ref CatalogModel catalog,
         Dictionary<string, NodeTableData> nodeTables,
         Dictionary<string, RelTableData> relTables,
-        IReadOnlyList<WALRecordBase> replayedWalRecords, long snapshotWalOffset)
+        IReadOnlyList<WALRecordBase> replayedWalRecords, long snapshotWalOffset, long graphStart)
     {
+        long graphPosition = graphStart;
         foreach (var record in replayedWalRecords)
         {
             if (record.EndOffset <= snapshotWalOffset) continue;
+            // Apply complete graph records in WAL order. A DROP and a CREATE can
+            // reuse a name even within a single explicitly committed transaction.
+            long graphLimit = record is CommitWALRecord commit ? commit.GraphLogCommittedOffset : record.PriorGraphWriteLimit;
+            if (graphLimit > graphPosition)
+                graphPosition = GraphLogReader.ApplyLog(path, nodeTables, relTables, graphLimit, graphPosition);
             if (record is CatalogSnapshotWALRecord snapshot)
             {
                 using var reader = new BinaryReader(new MemoryStream(snapshot.Catalog));
@@ -2866,9 +2861,7 @@ public class BogDatabase : IDisposable
             }
             else if (record is Transaction.CreateCatalogEntryWALRecord createRecord && createRecord.SerializedEntry.Length > 0)
             {
-                using var ms = new System.IO.MemoryStream(createRecord.SerializedEntry);
-                using var br = new System.IO.BinaryReader(ms);
-                var entry = BogDb.Core.Catalog.CatalogEntry.Deserialize(br);
+                var entry = createRecord.ReadEntry();
                 if (!catalog.ContainsTable(null, entry.Name))
                 {
                     if (entry is not BogDb.Core.Catalog.TableCatalogEntry tableEntry)
@@ -2886,6 +2879,7 @@ public class BogDatabase : IDisposable
                 ApplyDroppedTableRecord(catalog, nodeTables, relTables, dropRecord.EntryId);
             }
         }
+        return graphPosition > graphStart;
     }
 
     private static long GetMaxCommittedGraphLogOffset(IReadOnlyList<WALRecordBase> replayedWalRecords)
@@ -3106,20 +3100,21 @@ public class BogDatabase : IDisposable
         return CatalogModel.Deserialize(reader);
     }
 
-    private static (Dictionary<string, NodeTableData> nodeTables, Dictionary<string, RelTableData> relTables, ColumnarTableSerializer.ReplayPosition position) LoadGraphData(string databasePath, ref CatalogModel catalog)
+    private static (CatalogModel catalog, Dictionary<string, NodeTableData> nodeTables, Dictionary<string, RelTableData> relTables,
+        ColumnarTableSerializer.ReplayPosition position) LoadGraphData(string databasePath)
     {
         var nodeTables = new Dictionary<string, NodeTableData>();
         var relTables  = new Dictionary<string, RelTableData>();
         var graphDataPath = Path.Combine(databasePath, GraphDataFileName);
-        if (!ColumnarTableSerializer.TryReadSnapshot(graphDataPath, nodeTables, relTables, out var position) &&
-            ColumnarTableSerializer.CurrentSnapshotId(graphDataPath) != Guid.Empty)
-            throw new InvalidDataException("Cannot read the catalog and graph checkpoint.");
+        ColumnarTableSerializer.TryReadSnapshot(graphDataPath, nodeTables, relTables, out var position);
+        CatalogModel catalog;
         if (position.Catalog is { } bytes)
         {
             using var reader = new BinaryReader(new MemoryStream(bytes));
             catalog = CatalogModel.Deserialize(reader);
         }
-        return (nodeTables, relTables, position);
+        else catalog = LoadCatalog(databasePath) ?? new CatalogModel();
+        return (catalog, nodeTables, relTables, position);
     }
 
     private static bool ShouldApplyGraphLogFromRecords(string databasePath, IReadOnlyList<WALRecordBase> replayedWalRecords)

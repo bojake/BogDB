@@ -43,10 +43,22 @@ public sealed class PhysicalProjection : PhysicalOperator
         for (var i = 0; i < _projectionItems.Count; i++)
         {
             var item = _projectionItems[i];
-            if (item.Expression is VariableExpression { IsGraphEntity: true } ||
-                values[i] is Main.NodeProperties or Main.RelationshipValue) continue;
-            context.CurrentVariableIds?.Remove(item.ColumnName);
-            context.CurrentVariableProperties?.Remove(item.ColumnName);
+            if (item.Expression is VariableExpression { IsGraphEntity: true }) continue;
+            switch (values[i])
+            {
+                case Main.NodeProperties { NodeId: { } nodeId } node:
+                    (context.CurrentVariableIds ??= new())[item.ColumnName] = nodeId;
+                    (context.CurrentVariableProperties ??= new())[item.ColumnName] = node;
+                    break;
+                case Main.RelationshipValue rel:
+                    (context.CurrentVariableIds ??= new())[item.ColumnName] = rel.Row;
+                    (context.CurrentVariableProperties ??= new())[item.ColumnName] = rel;
+                    break;
+                default:
+                    context.CurrentVariableIds?.Remove(item.ColumnName);
+                    context.CurrentVariableProperties?.Remove(item.ColumnName);
+                    break;
+            }
         }
         context.CurrentProjectionRow = values;
         return true;

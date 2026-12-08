@@ -25,6 +25,22 @@ public class WALReplayerTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CreateTableReplayReadsBothHistoricalEnvelopeAndStandaloneEntry(bool prefixType)
+    {
+        var entry = new BogDb.Core.Catalog.RelGroupCatalogEntry("RR");
+        using var buffer = new MemoryStream();
+        using (var writer = new BinaryWriter(buffer, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            if (prefixType) writer.Write((byte)entry.Type);
+            entry.Serialize(writer);
+        }
+        var record = new CreateCatalogEntryWALRecord { EntryType = (byte)entry.Type, SerializedEntry = buffer.ToArray() };
+        Assert.Equal("RR", record.ReadEntry().Name);
+    }
+
     [Fact]
     public void PageUpdateWALRecord_ReplayOvewritesTargetPage()
     {

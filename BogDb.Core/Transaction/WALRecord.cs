@@ -77,6 +77,8 @@ public struct WALFileHeader
 public abstract class WALRecordBase
 {
     internal long EndOffset { get; set; }
+    // Recovery-only boundary for records written to the graph log before this DDL.
+    internal long PriorGraphWriteLimit { get; set; }
     public abstract WALLogicalRecordType RecordType { get; }
 
     public void SerializeWithHeader(BinaryWriter writer)
@@ -197,6 +199,33 @@ public sealed class CreateCatalogEntryWALRecord : WALRecordBase
     public bool IsInternal { get; init; }
 
     public override WALLogicalRecordType RecordType => WALLogicalRecordType.CREATE_CATALOG_ENTRY_RECORD;
+
+    internal Catalog.CatalogEntry ReadEntry()
+    {
+        using var reader = new BinaryReader(new MemoryStream(SerializedEntry));
+        // File-backed writers prefix the serializer's discriminator with the WAL
+        // entry type. Logical replay also accepts standalone serialized entries.
+        if (SerializedEntry.Length >= 2 && SerializedEntry[0] == EntryType && SerializedEntry[1] == EntryType)
+        {
+            reader.BaseStream.Position = 1;
+            try { return ReadCompleteEntry(reader); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or FormatException)
+            {
+                // A standalone entry can start with the same bytes (e.g. a
+                // relationship table with a two-byte name). Try its standard layout.
+                reader.BaseStream.Position = 0;
+            }
+        }
+        return ReadCompleteEntry(reader);
+    }
+
+    private static Catalog.CatalogEntry ReadCompleteEntry(BinaryReader reader)
+    {
+        var entry = Catalog.CatalogEntry.Deserialize(reader);
+        if (reader.BaseStream.Position != reader.BaseStream.Length)
+            throw new InvalidDataException("Unexpected bytes after CREATE TABLE entry.");
+        return entry;
+    }
 
     protected override void Serialize(BinaryWriter writer)
     {

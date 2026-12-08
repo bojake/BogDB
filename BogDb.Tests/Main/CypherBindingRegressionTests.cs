@@ -685,6 +685,49 @@ public sealed class CypherBindingRegressionTests : IDisposable
         Assert.Equal(new long[] { 99, 1, 99 }, rows.Select(r => r.GetInt64(2)));
     }
 
+    [Theory]
+    [InlineData("q")]
+    [InlineData("computed")]
+    public void DeleteUsesComputedEntityIdentityAcrossUnion(string alias)
+    {
+        SeedThreeNodes();
+        var call = "CALL { MATCH (p:P {id:1}) RETURN p UNION ALL " +
+            $"MATCH (s:P {{id:2}}), (q:P {{id:3}}) RETURN CASE WHEN true THEN s ELSE null END AS {alias} }} ";
+        Assert.Equal(new long[] { 1, 2 }, Run(call + "RETURN p.id").Select(row => row.GetInt64(0)));
+        Assert.Equal(2L, Assert.Single(Run(call + "DELETE p RETURN count(*)")).GetInt64(0));
+        Assert.Equal(3L, Assert.Single(Run("MATCH (p:P) RETURN p.id")).GetInt64(0));
+    }
+
+    [Theory]
+    [InlineData("[1,2,3]")]
+    [InlineData("[3,1,2]")]
+    public void SparseUnionFallbackUsesInvocationWidthInEitherOrder(string order)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("sparse", args =>
+            new() { [Equals(args[0], 1L) ? "a" : "b"] = args[0] }));
+        var rows = Run($"UNWIND {order} AS k CALL {{ WITH k AS arg WHERE arg<3 CALL sparse(arg) YIELD * RETURN * " +
+            "UNION ALL RETURN 42 AS z,99 AS filler } RETURN * ORDER BY k,arg");
+        Assert.Equal(new[] { "k", "arg", "a", "b" }, rows.ColumnNames);
+        Assert.Equal(new object?[] { 1L, 99L, null, null, 99L }, rows.Select(row => row.GetValue(2)));
+        Assert.Equal(new object?[] { null, null, 2L, 99L, null }, rows.Select(row => row.GetValue(3)));
+    }
+
+    [Fact]
+    public void SpilledSortRestoresCorrelatedUnionWildcardFields()
+    {
+        using var db = BogDatabase.CreateInMemory(new BogDatabaseOptions().WithBufferPoolSizeBytes(32 * 1024));
+        using var conn = new BogConnection(db);
+        string payload = new string('x', 8192);
+        db.FunctionRegistry.Register(new FunctionRows("wide", _ => new() { ["v"] = payload }));
+        var result = conn.Query("UNWIND [1,2] AS k CALL { WITH k AS arg WHERE arg=2 CALL wide() YIELD * RETURN * " +
+            "UNION ALL RETURN 42 AS z,99 AS filler } RETURN * ORDER BY k,arg",
+            new BogDbQueryMetricsOptions { CaptureExecutionMetrics = true });
+        Assert.True(result.IsSuccess, result.ErrorMessage);
+        Assert.True(result.ExecutionMetrics!.SpillCount > 0);
+        Assert.Equal(new[] { "k", "arg", "v" }, result.ColumnNames);
+        Assert.Equal(new object?[] { 99L, payload, 99L }, result.Select(row => row.GetValue(2)));
+    }
+
     [Fact]
     public void OptionalMatchPreservesTheScalarReboundInsideACorrelatedCall()
     {

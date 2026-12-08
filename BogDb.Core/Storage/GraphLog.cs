@@ -156,29 +156,29 @@ internal static class GraphLogReader
         ApplyLog(dbPath, nodeTables, relTables, long.MaxValue);
     }
 
-    public static void ApplyLog(
+    public static long ApplyLog(
         string dbPath,
         Dictionary<string, NodeTableData> nodeTables,
         Dictionary<string, RelTableData> relTables,
         long maxOffset, long startOffset = 0)
     {
         var logPath = Path.Combine(dbPath, "graph-log.bin");
-        if (!DatabaseFiles.Exists(logPath)) return;
+        if (!DatabaseFiles.Exists(logPath)) return startOffset;
 
         using var stream = DatabaseFiles.Open(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        if (stream.Length == 0 || maxOffset <= 0) return;
+        if (stream.Length == 0 || maxOffset <= 0) return startOffset;
 
         stream.Position = startOffset;
         var readLimit = Math.Min(stream.Length, maxOffset);
-        if (readLimit <= 0) return;
 
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         while (stream.Position < readLimit)
         {
             if (!GraphLogFormat.TryReadRecord(reader, out var record))
-                return;
+                break;
 
             GraphLogFormat.Apply(record, nodeTables, relTables);
         }
+        return stream.Position;
     }
 }

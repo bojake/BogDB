@@ -53,6 +53,10 @@ namespace BogDb.Core.Storage
         [DllImport("System.Native", EntryPoint = "SystemNative_Stat", SetLastError = true)]
         private static extern int Stat(string path, out UnixFileStatus status);
 
+        internal static bool SameFile(SafeFileHandle left, SafeFileHandle right) =>
+            FStat(left.DangerousGetHandle(), out var a) == 0 &&
+            FStat(right.DangerousGetHandle(), out var b) == 0 && a.SameFile(b);
+
         // POSIX renameat resolves both names relative to this open directory,
         // even if another process renames or replaces its original pathname.
         private sealed class DirectoryStream : SafeHandleZeroOrMinusOneIsInvalid

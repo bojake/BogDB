@@ -33,15 +33,22 @@ internal static class ColumnarTableSerializer
             => Offset > 0 && Transaction.WAL.ReadGeneration(dbPath) == Generation ? Offset : 0;
     }
 
-    internal static Guid CurrentSnapshotId(string path)
+    internal static bool IsCurrentSnapshot(string path, Guid expected)
     {
-        if (!DatabaseFiles.Exists(path)) return Guid.Empty;
+        if (!DatabaseFiles.Exists(path)) return expected == Guid.Empty;
         using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-        if (stream.Length < 20) return Guid.Empty;
-        stream.Seek(-20, SeekOrigin.End);
         using var reader = new BinaryReader(stream);
-        var id = new Guid(reader.ReadBytes(16));
-        return reader.ReadInt32() == SnapshotIdMagic ? id : Guid.Empty;
+        if (stream.Length < 20 || reader.ReadInt32() != Magic || reader.ReadInt32() != Version)
+            return expected == Guid.Empty;
+        stream.Seek(-20, SeekOrigin.End);
+        var candidate = new Guid(reader.ReadBytes(16));
+        if (reader.ReadInt32() != SnapshotIdMagic) return expected == Guid.Empty;
+        if (expected != Guid.Empty) return candidate == expected;
+
+        // A trailerless v2 relationship value can end with the footer marker.
+        // Only in this ambiguous case, walk the sections to locate the trailer.
+        stream.Position = 8;
+        return ReadColumnarSnapshot(reader, Version, new(), new()).SnapshotId == Guid.Empty;
     }
 
     public static void WriteSnapshot(
@@ -95,10 +102,28 @@ internal static class ColumnarTableSerializer
         nodeTables.Clear();
         relTables.Clear();
 
-        if (TryReadColumnarSnapshot(inputPath, nodeTables, relTables, out replayPosition))
+        using var stream = DatabaseFiles.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        using var reader = new BinaryReader(stream);
+        try
+        {
+            if (reader.ReadInt32() == Magic)
+            {
+                int version = reader.ReadInt32();
+                if (version is < 1 or > Version)
+                    throw new InvalidDataException($"Unknown graph snapshot version {version}.");
+                replayPosition = ReadColumnarSnapshot(reader, version, nodeTables, relTables);
+            }
+            else
+            {
+                stream.Position = 0;
+                ReadLegacySnapshot(reader, nodeTables, relTables);
+            }
             return true;
-
-        return TryReadLegacySnapshot(inputPath, nodeTables, relTables);
+        }
+        catch (EndOfStreamException ex)
+        {
+            throw new InvalidDataException("Incomplete graph checkpoint.", ex);
+        }
     }
 
     private static void WriteNodeSection(BinaryWriter writer, Dictionary<string, NodeTableData> nodeTables)
@@ -180,186 +205,156 @@ internal static class ColumnarTableSerializer
         }
     }
 
-    private static bool TryReadColumnarSnapshot(
-        string inputPath,
-        Dictionary<string, NodeTableData> nodeTables,
-        Dictionary<string, RelTableData> relTables,
-        out ReplayPosition replayPosition)
+    private static ReplayPosition ReadColumnarSnapshot(BinaryReader reader, int version,
+        Dictionary<string, NodeTableData> nodeTables, Dictionary<string, RelTableData> relTables)
     {
-        replayPosition = default;
-        try
+        var stream = reader.BaseStream;
+        ReplayPosition replayPosition = default;
+        var nodeTableCount = reader.ReadInt32();
+        if (nodeTableCount < 0) throw new InvalidDataException("Invalid node table count.");
+        for (var i = 0; i < nodeTableCount; i++)
         {
-            using var stream = DatabaseFiles.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            using var reader = new BinaryReader(stream);
+            var tableName = reader.ReadString();
+            var rowCount = reader.ReadInt32();
+            var numProps = reader.ReadInt32();
+            var propNames = new string[numProps];
+            for (var p = 0; p < numProps; p++)
+                propNames[p] = reader.ReadString();
 
-            if (stream.Length < sizeof(int) * 2)
-                return false;
+            var ids = new object[rowCount];
+            for (var r = 0; r < rowCount; r++)
+                ids[r] = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
 
-            var magic = reader.ReadInt32();
-            var version = reader.ReadInt32();
-            if (magic != Magic || (version != 1 && version != Version))
-                return false;
-
-            var nodeTableCount = reader.ReadInt32();
-            for (var i = 0; i < nodeTableCount; i++)
+            var columns = new object?[numProps][];
+            for (var p = 0; p < numProps; p++)
             {
-                var tableName = reader.ReadString();
-                var rowCount = reader.ReadInt32();
-                var numProps = reader.ReadInt32();
-                var propNames = new string[numProps];
-                for (var p = 0; p < numProps; p++)
-                    propNames[p] = reader.ReadString();
-
-                var ids = new object[rowCount];
-                for (var r = 0; r < rowCount; r++)
-                    ids[r] = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
-
-                var columns = new object?[numProps][];
-                for (var p = 0; p < numProps; p++)
-                {
-                    columns[p] = new object?[rowCount];
-                    for (var r = 0; r < rowCount; r++)
-                    {
-                        var hasValue = reader.ReadBoolean();
-                        columns[p][r] = hasValue ? GraphDataSerializer.ReadValue(reader) : null;
-                    }
-                }
-
-                var table = new NodeTableData();
+                columns[p] = new object?[rowCount];
                 for (var r = 0; r < rowCount; r++)
                 {
-                    var props = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-                    for (var p = 0; p < numProps; p++)
-                    {
-                        var value = columns[p][r];
-                        if (value is not null)
-                            props[propNames[p]] = value;
-                    }
-                    table.Upsert(ids[r], props);
+                    var hasValue = reader.ReadBoolean();
+                    columns[p][r] = hasValue ? GraphDataSerializer.ReadValue(reader) : null;
                 }
-                nodeTables[tableName] = table;
             }
 
-            var relTableCount = reader.ReadInt32();
-            for (var i = 0; i < relTableCount; i++)
+            var table = new NodeTableData();
+            for (var r = 0; r < rowCount; r++)
             {
-                var tableName = reader.ReadString();
-                var fromTable = version >= 2 ? reader.ReadString() : string.Empty;
-                var toTable = version >= 2 ? reader.ReadString() : string.Empty;
-                var rowCount = reader.ReadInt32();
-                var numProps = reader.ReadInt32();
-                var propNames = new string[numProps];
-                for (var p = 0; p < numProps; p++)
-                    propNames[p] = reader.ReadString();
-
-                var edges = new EdgeKey[rowCount];
-                for (var r = 0; r < rowCount; r++)
-                {
-                    var from = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
-                    var to = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
-                    edges[r] = new EdgeKey(from, to);
-                }
-
-                var columns = new object?[numProps][];
+                var props = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                 for (var p = 0; p < numProps; p++)
                 {
-                    columns[p] = new object?[rowCount];
-                    for (var r = 0; r < rowCount; r++)
-                    {
-                        var hasValue = reader.ReadBoolean();
-                        columns[p][r] = hasValue ? GraphDataSerializer.ReadValue(reader) : null;
-                    }
+                    var value = columns[p][r];
+                    if (value is not null)
+                        props[propNames[p]] = value;
                 }
-
-                var table = new RelTableData(fromTable, toTable);
-                for (var r = 0; r < rowCount; r++)
-                {
-                    var props = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-                    for (var p = 0; p < numProps; p++)
-                    {
-                        var value = columns[p][r];
-                        if (value is not null)
-                            props[propNames[p]] = value;
-                    }
-                    table.Insert(edges[r], props);
-                }
-                relTables[tableName] = table;
+                table.Upsert(ids[r], props);
             }
-
-            if (stream.Position < stream.Length && reader.ReadInt32() == ReplayPositionMagic)
-            {
-                replayPosition = new ReplayPosition(new Guid(reader.ReadBytes(16)), reader.ReadInt64());
-                if (stream.Position < stream.Length)
-                {
-                    long walOffset = reader.ReadInt64();
-                    int length = reader.ReadInt32();
-                    if (length < 0 || length != stream.Length - stream.Position - 20)
-                        throw new InvalidDataException("Invalid checkpoint catalog length.");
-                    replayPosition = replayPosition with
-                    {
-                        WalOffset = walOffset,
-                        Catalog = reader.ReadBytes(length),
-                        SnapshotId = new Guid(reader.ReadBytes(16))
-                    };
-                    if (reader.ReadInt32() != SnapshotIdMagic) throw new InvalidDataException("Invalid checkpoint footer.");
-                }
-            }
-            return true;
+            nodeTables[tableName] = table;
         }
-        catch
+
+        var relTableCount = reader.ReadInt32();
+        if (relTableCount < 0) throw new InvalidDataException("Invalid relationship table count.");
+        for (var i = 0; i < relTableCount; i++)
         {
-            nodeTables.Clear();
-            relTables.Clear();
-            return false;
+            var tableName = reader.ReadString();
+            var fromTable = version >= 2 ? reader.ReadString() : string.Empty;
+            var toTable = version >= 2 ? reader.ReadString() : string.Empty;
+            var rowCount = reader.ReadInt32();
+            var numProps = reader.ReadInt32();
+            var propNames = new string[numProps];
+            for (var p = 0; p < numProps; p++)
+                propNames[p] = reader.ReadString();
+
+            var edges = new EdgeKey[rowCount];
+            for (var r = 0; r < rowCount; r++)
+            {
+                var from = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
+                var to = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
+                edges[r] = new EdgeKey(from, to);
+            }
+
+            var columns = new object?[numProps][];
+            for (var p = 0; p < numProps; p++)
+            {
+                columns[p] = new object?[rowCount];
+                for (var r = 0; r < rowCount; r++)
+                {
+                    var hasValue = reader.ReadBoolean();
+                    columns[p][r] = hasValue ? GraphDataSerializer.ReadValue(reader) : null;
+                }
+            }
+
+            var table = new RelTableData(fromTable, toTable);
+            for (var r = 0; r < rowCount; r++)
+            {
+                var props = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                for (var p = 0; p < numProps; p++)
+                {
+                    var value = columns[p][r];
+                    if (value is not null)
+                        props[propNames[p]] = value;
+                }
+                table.Insert(edges[r], props);
+            }
+            relTables[tableName] = table;
         }
+
+        if (stream.Position < stream.Length)
+        {
+            if (reader.ReadInt32() != ReplayPositionMagic) throw new InvalidDataException("Invalid checkpoint trailer.");
+            replayPosition = new ReplayPosition(new Guid(reader.ReadBytes(16)), reader.ReadInt64());
+            if (stream.Position < stream.Length)
+            {
+                long walOffset = reader.ReadInt64();
+                int length = reader.ReadInt32();
+                if (length < 0 || length != stream.Length - stream.Position - 20)
+                    throw new InvalidDataException("Invalid checkpoint catalog length.");
+                replayPosition = replayPosition with
+                {
+                    WalOffset = walOffset,
+                    Catalog = reader.ReadBytes(length),
+                    SnapshotId = new Guid(reader.ReadBytes(16))
+                };
+                if (reader.ReadInt32() != SnapshotIdMagic) throw new InvalidDataException("Invalid checkpoint footer.");
+            }
+        }
+        return replayPosition;
     }
 
-    private static bool TryReadLegacySnapshot(
-        string inputPath,
-        Dictionary<string, NodeTableData> nodeTables,
+    private static void ReadLegacySnapshot(BinaryReader reader, Dictionary<string, NodeTableData> nodeTables,
         Dictionary<string, RelTableData> relTables)
     {
-        try
+        var nodeTableCount = reader.ReadInt32();
+        if (nodeTableCount < 0) throw new InvalidDataException("Invalid node table count.");
+        for (var i = 0; i < nodeTableCount; i++)
         {
-            using var stream = DatabaseFiles.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            using var reader = new BinaryReader(stream);
-
-            var nodeTableCount = reader.ReadInt32();
-            for (var i = 0; i < nodeTableCount; i++)
+            var tableName = reader.ReadString();
+            var rowCount = reader.ReadInt32();
+            var table = new NodeTableData();
+            for (var row = 0; row < rowCount; row++)
             {
-                var tableName = reader.ReadString();
-                var rowCount = reader.ReadInt32();
-                var table = new NodeTableData();
-                for (var row = 0; row < rowCount; row++)
-                {
-                    var id = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
-                    table.Upsert(id, GraphDataSerializer.ReadProperties(reader));
-                }
-                nodeTables[tableName] = table;
+                var id = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
+                table.Upsert(id, GraphDataSerializer.ReadProperties(reader));
             }
-
-            var relTableCount = reader.ReadInt32();
-            for (var i = 0; i < relTableCount; i++)
-            {
-                var tableName = reader.ReadString();
-                var rowCount = reader.ReadInt32();
-                var table = new RelTableData();
-                for (var row = 0; row < rowCount; row++)
-                {
-                    var from = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
-                    var to = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
-                    table.Insert(new EdgeKey(from, to), GraphDataSerializer.ReadProperties(reader));
-                }
-                relTables[tableName] = table;
-            }
-            return true;
+            nodeTables[tableName] = table;
         }
-        catch
+
+        var relTableCount = reader.ReadInt32();
+        if (relTableCount < 0) throw new InvalidDataException("Invalid relationship table count.");
+        for (var i = 0; i < relTableCount; i++)
         {
-            nodeTables.Clear();
-            relTables.Clear();
-            return false;
+            var tableName = reader.ReadString();
+            var rowCount = reader.ReadInt32();
+            var table = new RelTableData();
+            for (var row = 0; row < rowCount; row++)
+            {
+                var from = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
+                var to = GraphDataSerializer.ReadValue(reader) ?? Guid.NewGuid().ToString();
+                table.Insert(new EdgeKey(from, to), GraphDataSerializer.ReadProperties(reader));
+            }
+            relTables[tableName] = table;
         }
+        if (reader.BaseStream.Position != reader.BaseStream.Length)
+            throw new InvalidDataException("Unexpected bytes after legacy graph snapshot.");
     }
 
     private static List<string> CollectPropertyNames(List<KeyValuePair<object, Dictionary<string, object>>> rows)

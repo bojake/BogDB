@@ -45,6 +45,15 @@ public static class DatabaseFiles
             return new FileStream(path, mode, access, share, bufferSize, options);
         const int create = 0x200, exclusive = 0x800, truncate = 0x400, closeOnExec = 0x1000000;
         const int sharedLock = 0x10, exclusiveLock = 0x20, nonBlocking = 0x4;
+        const FileOptions supported = FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.WriteThrough |
+            FileOptions.SequentialScan | FileOptions.RandomAccess;
+        if ((options & ~supported) != 0)
+            throw new PlatformNotSupportedException($"Unsupported macOS file options: {options & ~supported}.");
+        ArgumentOutOfRangeException.ThrowIfNegative(bufferSize);
+        if (access is < FileAccess.Read or > FileAccess.ReadWrite ||
+            (access == FileAccess.Read && mode is FileMode.Create or FileMode.CreateNew or FileMode.Truncate or FileMode.Append) ||
+            (mode == FileMode.Append && access != FileAccess.Write))
+            throw new ArgumentException("Invalid access for this file mode.", nameof(access));
         var flags = mode switch
         {
             FileMode.Open => 0,
@@ -58,11 +67,84 @@ public static class DatabaseFiles
         // Darwin supports atomic flock acquisition during open. Match the sharing
         // convention used by .NET's Unix FileStream.
         flags |= share == FileShare.None ? exclusiveLock : sharedLock;
-        int opened = OpenAt(fd, name, flags | closeOnExec | nonBlocking | ((int)access - 1), 0x1b6); // 0666, filtered by umask
-        if (opened < 0) throw Error(path);
-        var handle = new SafeFileHandle((IntPtr)opened, ownsHandle: true);
-        try { return new FileStream(handle, access, bufferSize); }
-        catch { handle.Dispose(); throw; }
+        if (options.HasFlag(FileOptions.WriteThrough)) flags |= 0x80; // O_SYNC
+        SafeFileHandle? parent = null;
+        SafeFileHandle? handle = null;
+        try
+        {
+            if (options.HasFlag(FileOptions.DeleteOnClose))
+            {
+                // Open and unlink relative to the same parent, even when this
+                // stream outlives its database or the directory gets renamed.
+                var parentName = Path.GetDirectoryName(name);
+                int directory = OpenAt(fd, string.IsNullOrEmpty(parentName) ? "." : parentName,
+                    closeOnExec | 0x100000, 0); // O_DIRECTORY
+                if (directory < 0) throw Error(path);
+                parent = new SafeFileHandle(directory, ownsHandle: true);
+                fd = directory;
+                name = Path.GetFileName(name);
+            }
+            int opened = OpenAt(fd, name, flags | closeOnExec | nonBlocking | ((int)access - 1), 0x1b6); // 0666, filtered by umask
+            if (opened < 0) throw Error(path);
+            handle = new SafeFileHandle(opened, ownsHandle: true);
+            var managedOptions = options & (FileOptions.Asynchronous | FileOptions.RandomAccess | FileOptions.SequentialScan);
+            if (managedOptions != FileOptions.None)
+            {
+                // Darwin's /dev/fd/N duplicates this already-open regular file.
+                // Let .NET configure its I/O strategy on the duplicate.
+                var configured = File.OpenHandle($"/dev/fd/{opened}", FileMode.Open, access, share, managedOptions);
+                handle.Dispose();
+                handle = configured;
+            }
+            bool isAsync = options.HasFlag(FileOptions.Asynchronous);
+            FileStream stream = parent == null
+                ? new FileStream(handle, access, bufferSize, isAsync)
+                : new DeleteOnCloseStream(handle, access, bufferSize, isAsync, parent, name);
+            if (mode == FileMode.Append) stream.Seek(0, SeekOrigin.End);
+            return stream;
+        }
+        catch
+        {
+            parent?.Dispose();
+            handle?.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class DeleteOnCloseStream : FileStream
+    {
+        private readonly SafeFileHandle _file;
+        private SafeFileHandle? _directory;
+        private readonly string _name;
+
+        internal DeleteOnCloseStream(SafeFileHandle file, FileAccess access, int bufferSize, bool isAsync,
+            SafeFileHandle directory, string name) : base(file, access, bufferSize, isAsync)
+        {
+            _file = file;
+            _directory = directory;
+            _name = name;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            var parent = Interlocked.Exchange(ref _directory, null);
+            if (parent == null) return;
+            try
+            {
+                if (!_file.IsClosed)
+                {
+                    int fd = parent.DangerousGetHandle().ToInt32();
+                    using var current = new SafeFileHandle(OpenAt(fd, _name, 0x8000 | 0x1000000, 0), true); // O_EVTONLY | O_CLOEXEC
+                    if (!current.IsInvalid && DatabaseLockManager.SameFile(_file, current))
+                        UnlinkAt(fd, _name, 0);
+                }
+            }
+            finally
+            {
+                parent.Dispose();
+                base.Dispose(disposing);
+            }
+        }
     }
 
     public static bool Exists(string path) => Relative(path, out var fd, out var name)
