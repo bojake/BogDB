@@ -30,7 +30,7 @@ public sealed class Skip : PhysicalOperator
         _currentSkipped = 0;
     }
 
-    public override bool GetNextTuple(ExecutionContext context)
+    private void EvaluateSkip(ExecutionContext context)
     {
         if (!_isEvaluated)
         {
@@ -40,7 +40,18 @@ public sealed class Skip : PhysicalOperator
             _skipNumber = count > 0 ? (ulong)count : 0;
             _isEvaluated = true;
         }
+    }
 
+    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    {
+        EvaluateSkip(context);
+        ulong count = rowLimit + Math.Min(_skipNumber, ulong.MaxValue - rowLimit);
+        _child.PrepareYieldSchema(context, count);
+    }
+
+    public override bool GetNextTuple(ExecutionContext context)
+    {
+        EvaluateSkip(context);
         while (_currentSkipped < _skipNumber)
         {
             if (!_child.GetNextTuple(context))

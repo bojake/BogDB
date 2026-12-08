@@ -452,7 +452,7 @@ public sealed class WALReplayer
         Main.BogConnection connection)
     {
         if (record.SerializedEntry.Length > 0)
-            database.ReplayCreateTable(record.ReadEntry());
+            database.ReplayCreateTable(record);
     }
 
     private static void ReplayDropCatalogEntry(

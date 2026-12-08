@@ -770,6 +770,71 @@ public sealed class BogDatabaseOptionsTests
     }
 
     [Fact]
+    public async Task RolledBackTableIdGapPreservesDropAndRecreateDuringRecovery()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            const string create = "CREATE NODE TABLE X(id INT64, PRIMARY KEY(id))";
+            using var child = StartProcessHost("exit-after-alter", live, "graph-data.bin.tmp",
+                "BEGIN TRANSACTION", "CREATE NODE TABLE Aborted(id INT64, PRIMARY KEY(id))", "ROLLBACK",
+                "BEGIN TRANSACTION", create, "CREATE (:X {id:12})", "DROP TABLE X", create, "CREATE (:X {id:22})", "COMMIT");
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 33);
+            Directory.Delete(Path.Combine(archive, "graph-data.bin.tmp"));
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                using var conn = new BogConnection(db);
+                Assert.Equal(22L, Assert.Single(conn.Query("MATCH (x:X) RETURN x.id")).GetInt64(0));
+                Assert.Equal(11L, Assert.Single(conn.Query("MATCH (p:P) RETURN p.id")).GetInt64(0));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task RecoveredTableLookupsUseCatalogCasingRules()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            using var child = StartProcessHost("exit-after-alter", live, "graph-data.bin.tmp", "CREATE (:P {id:22})");
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 33);
+            Directory.Delete(Path.Combine(archive, "graph-data.bin.tmp"));
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                foreach (string table in new[] { "P", "p" })
+                {
+                    Assert.Equal(new long[] { 11, 22 }, db.EnumerateNodeRows(table).Select(row => (long)row.Key).Order());
+                    var rows = db.EnumerateNodeRowsWithOffsets(table).ToArray();
+                    Assert.Equal(new long[] { 11, 22 }, rows.Select(row => (long)row.Id).Order());
+                    foreach (var row in rows)
+                    {
+                        Assert.True(db.TryGetNodeOffset(table, row.Id, out var offset));
+                        Assert.Equal(row.Offset, offset);
+                        Assert.True(db.TryGetNodeRowByOffset(table, offset, null, out var found));
+                        Assert.Equal(row.Id, found!.Id);
+                    }
+                }
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task SwappedTableNamesRecoverWithTheirCommittedSchemas()
     {
         var root = Directory.CreateTempSubdirectory().FullName;
@@ -1061,6 +1126,53 @@ public sealed class BogDatabaseOptionsTests
             Assert.Equal("abcdef", File.ReadAllText(stream.Name));
             using var reader = new StreamReader(DatabaseFiles.Open(stream.Name, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
             Assert.Equal("abcdef", reader.ReadToEnd());
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task PublishedFileNameRespectsExclusiveSharing(string fileSystem) =>
+        CheckFileOnMountedVolume(fileSystem, (path, options) =>
+        {
+            using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 4096, options);
+            foreach (var name in new[] { path, stream.Name, path })
+                Assert.Throws<IOException>(() => DatabaseFiles.Open(name, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task PublishedFileNameSupportsDeleteOnClose(string fileSystem) =>
+        CheckFileOnMountedVolume(fileSystem, (path, options) =>
+        {
+            using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, options);
+            using (DatabaseFiles.Open(stream.Name, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096,
+                       options | FileOptions.DeleteOnClose)) { }
+            Assert.False(DatabaseFiles.Exists(path));
+            Assert.Equal((int)'a', stream.ReadByte());
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task PublishedFileNameSupportsExistenceAndIndependentOpens(string fileSystem) =>
+        CheckFileOnMountedVolume(fileSystem, (path, options) =>
+        {
+            using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, options);
+            Assert.True(DatabaseFiles.Exists(stream.Name));
+            var moved = path + ".moved";
+            DatabaseFiles.Replace(path, moved);
+            DatabaseFiles.WriteAllText(path, "replacement");
+            try
+            {
+                using var writer = DatabaseFiles.Open(stream.Name, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                writer.WriteByte((byte)'X');
+                writer.Flush();
+                Assert.Equal(0, stream.Position);
+                Assert.Equal((int)'X', stream.ReadByte());
+                Assert.Equal("replacement", DatabaseFiles.ReadAllText(path));
+            }
+            finally { DatabaseFiles.Delete(moved); }
         });
 
     [Theory]

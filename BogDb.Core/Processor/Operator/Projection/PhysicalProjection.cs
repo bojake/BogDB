@@ -18,9 +18,14 @@ public sealed class PhysicalProjection : PhysicalOperator
             v.VariableName != item.ColumnName).Select(item => (((VariableExpression)item.Expression).VariableName, item.ColumnName)).ToArray();
     }
 
+    private YieldSchemaBuffer? _preparedInput;
+
+    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit) =>
+        _preparedInput = YieldSchemaBuffer.PrepareInput(Children[0], context, rowLimit);
+
     public override bool GetNextTuple(ExecutionContext context)
     {
-        if (!Children[0].GetNextTuple(context))
+        if (!(_preparedInput?.ReadNext(context) ?? Children[0].GetNextTuple(context)))
         {
             return false;
         }

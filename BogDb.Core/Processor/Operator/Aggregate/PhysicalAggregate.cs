@@ -59,6 +59,14 @@ public sealed class PhysicalAggregate : PhysicalOperator
         uint id)
         : this(allItems, Array.Empty<BoundProjectionItem>(), child, id) { }
 
+    private YieldSchemaBuffer? _preparedInput;
+
+    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit) =>
+        _preparedInput = YieldSchemaBuffer.PrepareInput(Children[0], context, ulong.MaxValue);
+
+    private bool ReadInput(ExecutionContext context) =>
+        _preparedInput?.ReadNext(context) ?? Children[0].GetNextTuple(context);
+
     public override bool GetNextTuple(ExecutionContext context)
     {
         if (!_exhausted)
@@ -125,7 +133,7 @@ public sealed class PhysicalAggregate : PhysicalOperator
     private List<AggregateRow> BuildGlobalAggregate(ExecutionContext context)
     {
         var state = new GroupState(_items.Count);
-        while (Children[0].GetNextTuple(context))
+        while (ReadInput(context))
             AccumulateRow(context, state, _items);
 
         // A global aggregate has no group keys, so nothing stays bound.
@@ -140,7 +148,7 @@ public sealed class PhysicalAggregate : PhysicalOperator
         var groups   = new Dictionary<GroupKey, GroupState>();
         var keyOrder = new List<GroupKey>(); // insertion order
 
-        while (Children[0].GetNextTuple(context))
+        while (ReadInput(context))
         {
             // Evaluate each group-key expression into a composite key with structural (Cypher) equality —
             // not a string form, which collapsed type-distinct keys such as long 1 and string '1'.

@@ -111,7 +111,10 @@ public sealed class CatalogSet : IDisposable
         }
     }
 
-    public ulong CreateEntry(Transaction.Transaction transaction, CatalogEntry entry)
+    public ulong CreateEntry(Transaction.Transaction transaction, CatalogEntry entry) =>
+        CreateEntry(transaction, entry, null);
+
+    internal ulong CreateEntry(Transaction.Transaction transaction, CatalogEntry entry, ulong? recordedId)
     {
         _lock.EnterWriteLock();
         try
@@ -125,7 +128,9 @@ public sealed class CatalogSet : IDisposable
                 }
             }
 
-            ulong oid = _nextOID++;
+            // A rollback can consume an ID without leaving a CREATE in the WAL.
+            ulong oid = recordedId ?? _nextOID;
+            _nextOID = Math.Max(_nextOID, checked(oid + 1));
             entry.SetOID(oid);
             entry.SetTimestamp(transaction.ID); 
             

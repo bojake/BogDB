@@ -26,6 +26,8 @@ public static class DatabaseFiles
     // the arm64 ABI. openat(2) interprets mode only when O_CREAT is present.
     [DllImport("libSystem.B.dylib", EntryPoint = "__openat", SetLastError = true)]
     private static extern int OpenAt(int fd, string path, int flags, int mode);
+    [DllImport("libSystem.B.dylib", EntryPoint = "__fcntl", SetLastError = true)]
+    private static extern int GetFilePath(SafeFileHandle fd, int command, [Out] byte[] path);
     [DllImport("libc", EntryPoint = "mkdirat", SetLastError = true)]
     private static extern int MkdirAt(int fd, string path, int mode);
     [DllImport("libc", EntryPoint = "renameat", SetLastError = true)]
@@ -107,7 +109,10 @@ public static class DatabaseFiles
             string descriptorPath = $"/dev/fd/{opened}";
             var streamMode = mode == FileMode.Append ? FileMode.Append : FileMode.Open;
             var streamOptions = options & (FileOptions.Asynchronous | FileOptions.RandomAccess | FileOptions.SequentialScan);
-            return new DescriptorFileStream(descriptorPath, streamMode, access, share, bufferSize, streamOptions, parent, name);
+            // Reopening /dev/fd/N duplicates the open file description, including its flock.
+            // Publish a filesystem pathname so callers get an independent open.
+            string filePath = ResolveFileName(handle) ?? throw Error(path);
+            return new DescriptorFileStream(descriptorPath, filePath, streamMode, access, share, bufferSize, streamOptions, parent, name);
         }
         catch
         {
@@ -116,22 +121,42 @@ public static class DatabaseFiles
         }
     }
 
+    private static string? ResolveFileName(SafeFileHandle file)
+    {
+        var buffer = new byte[1024]; // Darwin MAXPATHLEN
+        return GetFilePath(file, 50, buffer) < 0 ? null : // F_GETPATH
+            System.Text.Encoding.UTF8.GetString(buffer, 0, Array.IndexOf(buffer, (byte)0));
+    }
+
     private sealed class DescriptorFileStream : FileStream
     {
         private readonly SafeFileHandle _file;
         private SafeFileHandle? _directory;
         private readonly string _name;
+        private string _filePath;
 
-        internal DescriptorFileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize,
+        internal DescriptorFileStream(string path, string filePath, FileMode mode, FileAccess access, FileShare share, int bufferSize,
             FileOptions options, SafeFileHandle? directory, string name) : base(path, mode, access, share, bufferSize, options)
         {
             _file = SafeFileHandle;
-            Name = $"/dev/fd/{_file.DangerousGetHandle()}";
+            _filePath = filePath;
             _directory = directory;
             _name = name;
         }
 
-        public override string Name { get; }
+        public override string Name
+        {
+            get
+            {
+                // Resolve again while open so a renamed directory or file still names the pinned object.
+                try
+                {
+                    if (!_file.IsClosed && ResolveFileName(_file) is { } current) _filePath = current;
+                }
+                catch (ObjectDisposedException) { } // Dispose may race the SafeHandle call.
+                return _filePath;
+            }
+        }
 
         protected override void Dispose(bool disposing)
         {
@@ -154,7 +179,7 @@ public static class DatabaseFiles
         }
     }
 
-    public static bool Exists(string path) => Relative(path, out var fd, out var name)
+    public static bool Exists(string path) => Relative(path, out var fd, out var name) && name != "."
         ? AccessAt(fd, name, 0, 0) == 0 && AccessAt(fd, name + "/.", 0, 0) != 0 : File.Exists(path);
 
     internal static long Length(string path)

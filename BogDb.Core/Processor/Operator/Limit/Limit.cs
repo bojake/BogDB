@@ -31,7 +31,7 @@ public sealed class Limit : PhysicalOperator
         _currentYielded = 0;
     }
 
-    public override bool GetNextTuple(ExecutionContext context)
+    private ulong GetLimit(ExecutionContext context)
     {
         if (!_isEvaluated)
         {
@@ -42,7 +42,18 @@ public sealed class Limit : PhysicalOperator
             _isEvaluated = true;
         }
 
-        if (_currentYielded >= _limitNumber)
+        return _limitNumber;
+    }
+
+    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    {
+        ulong count = Math.Min(rowLimit, GetLimit(context));
+        if (count > 0) _child.PrepareYieldSchema(context, count);
+    }
+
+    public override bool GetNextTuple(ExecutionContext context)
+    {
+        if (_currentYielded >= GetLimit(context))
         {
             return false;
         }

@@ -2608,8 +2608,8 @@ public class BogDatabase : IDisposable
         _isInMemory = string.Equals(path, ":memory:", StringComparison.OrdinalIgnoreCase);
         IsReadOnly = Options.ReadOnly;
         Catalog = catalog ?? new CatalogModel();
-        NodeTables = nodeTables ?? new Dictionary<string, NodeTableData>();
-        RelTables = relTables ?? new Dictionary<string, RelTableData>();
+        NodeTables = nodeTables ?? new Dictionary<string, NodeTableData>(StringComparer.OrdinalIgnoreCase);
+        RelTables = relTables ?? new Dictionary<string, RelTableData>(StringComparer.OrdinalIgnoreCase);
         FunctionRegistry = new Extension.FunctionRegistry(() => _currentExtensionOwner);
         StandaloneTableFunctionRegistry = new Extension.StandaloneTableFunctionRegistry(() => _currentExtensionOwner);
         ScalarFunctionRegistry = new Extension.ScalarFunctionRegistry(() => _currentExtensionOwner);
@@ -2818,18 +2818,7 @@ public class BogDatabase : IDisposable
             }
             else if (record is Transaction.CreateCatalogEntryWALRecord createRecord && createRecord.SerializedEntry.Length > 0)
             {
-                var entry = createRecord.ReadEntry();
-                if (!catalog.ContainsTable(null, entry.Name))
-                {
-                    if (entry is not BogDb.Core.Catalog.TableCatalogEntry tableEntry)
-                        continue;
-
-                    catalog.CreateTableEntry(Transaction.Transaction.DUMMY_TRANSACTION, tableEntry);
-                    if (entry is BogDb.Core.Catalog.NodeTableCatalogEntry)
-                        nodeTables[entry.Name] = new NodeTableData();
-                    else if (entry is BogDb.Core.Catalog.RelGroupCatalogEntry relGroup)
-                        relTables[entry.Name] = new RelTableData(relGroup.SrcTableName, relGroup.DstTableName);
-                }
+                ApplyCreatedTableRecord(catalog, nodeTables, relTables, createRecord);
             }
             else if (record is Transaction.DropCatalogEntryWALRecord dropRecord)
             {
@@ -3060,8 +3049,8 @@ public class BogDatabase : IDisposable
     private static (CatalogModel catalog, Dictionary<string, NodeTableData> nodeTables, Dictionary<string, RelTableData> relTables,
         ColumnarTableSerializer.ReplayPosition position) LoadGraphData(string databasePath)
     {
-        var nodeTables = new Dictionary<string, NodeTableData>();
-        var relTables  = new Dictionary<string, RelTableData>();
+        var nodeTables = new Dictionary<string, NodeTableData>(StringComparer.OrdinalIgnoreCase);
+        var relTables  = new Dictionary<string, RelTableData>(StringComparer.OrdinalIgnoreCase);
         var graphDataPath = Path.Combine(databasePath, GraphDataFileName);
         ColumnarTableSerializer.TryReadSnapshot(graphDataPath, nodeTables, relTables, out var position);
         CatalogModel catalog;
@@ -3167,16 +3156,31 @@ public class BogDatabase : IDisposable
     /// </summary>
     public void ReplayCreateTable(BogDb.Core.Catalog.CatalogEntry entry)
     {
-        if (entry is not BogDb.Core.Catalog.TableCatalogEntry tableEntry)
-            return;
-        if (Catalog.ContainsTable(null, entry.Name))
-            return;
+        CreateRecoveredTable(Catalog, NodeTables, RelTables, entry, false,
+            entry.OID == BogDb.Core.Catalog.CatalogEntry.INVALID_OID ? null : entry.OID);
+    }
 
-        Catalog.CreateTableEntry(Transaction.Transaction.DUMMY_TRANSACTION, tableEntry);
+    internal void ReplayCreateTable(CreateCatalogEntryWALRecord record) =>
+        ApplyCreatedTableRecord(Catalog, NodeTables, RelTables, record);
+
+    private static void ApplyCreatedTableRecord(CatalogModel catalog, Dictionary<string, NodeTableData> nodeTables,
+        Dictionary<string, RelTableData> relTables, CreateCatalogEntryWALRecord record)
+    {
+        ulong id = record.TableId;
+        if (record.IsInternal) id |= BogDb.Core.Catalog.CatalogSet.INTERNAL_CATALOG_SET_START_OID;
+        CreateRecoveredTable(catalog, nodeTables, relTables, record.ReadEntry(), record.IsInternal, id);
+    }
+
+    private static void CreateRecoveredTable(CatalogModel catalog, Dictionary<string, NodeTableData> nodeTables,
+        Dictionary<string, RelTableData> relTables, BogDb.Core.Catalog.CatalogEntry entry, bool isInternal, ulong? recordedId)
+    {
+        if (entry is not BogDb.Core.Catalog.TableCatalogEntry tableEntry || catalog.ContainsTable(null, entry.Name))
+            return;
+        catalog.CreateTableEntry(Transaction.Transaction.DUMMY_TRANSACTION, tableEntry, isInternal, recordedId);
         if (entry is BogDb.Core.Catalog.NodeTableCatalogEntry)
-            NodeTables[entry.Name] = new NodeTableData();
+            nodeTables[entry.Name] = new NodeTableData();
         else if (entry is BogDb.Core.Catalog.RelGroupCatalogEntry relGroup)
-            RelTables[entry.Name] = new RelTableData(relGroup.SrcTableName, relGroup.DstTableName);
+            relTables[entry.Name] = new RelTableData(relGroup.SrcTableName, relGroup.DstTableName);
     }
 
     private static void BackfillRelTableMetadata(

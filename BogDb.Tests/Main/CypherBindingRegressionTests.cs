@@ -789,6 +789,49 @@ public sealed class CypherBindingRegressionTests : IDisposable
     }
 
     [Theory]
+    [InlineData("v")]
+    [InlineData("filler")]
+    public void WildcardDiscoverySeesEarlierCorrelatedWrites(string fallbackName)
+    {
+        Run("CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))");
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        var result = Run("UNWIND [1,2,3] AS k CALL { WITH k AS arg WHERE arg=3 MATCH (p:P {id:2}) " +
+            "WITH arg CALL one() YIELD * RETURN * UNION ALL WITH k AS z CREATE (:P {id:z}) " +
+            $"RETURN z AS a,99 AS {fallbackName} }} RETURN k,arg,v");
+        Assert.Equal(new long[] { 1, 2, 3, 3 }, result.Select(row => row.GetInt64(0)));
+        Assert.Equal(new long[] { 99, 99, 1, 99 }, result.Select(row => row.GetInt64(2)));
+        Assert.Equal(new long[] { 1, 2, 3 }, Run("MATCH (p:P) RETURN p.id ORDER BY p.id").Select(row => row.GetInt64(0)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WildcardDiscoveryDefersLeftReturnExpressions(bool limit)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run($"CREATE SEQUENCE q START 1 MAXVALUE {(limit ? 1 : 4)}");
+        if (limit) Run("RETURN nextval('q')");
+        string fallback = limit ? "7" : "nextval('q')";
+        var result = Run("UNWIND [1,2,3] AS k CALL { WITH k AS arg WHERE arg=3 CALL one() YIELD * " +
+            $"RETURN *,nextval('q') AS n UNION ALL RETURN 42 AS x,99 AS filler,{fallback} AS n }} " +
+            (limit ? "WITH * LIMIT 1 RETURN *" : "RETURN k,arg,v,n"));
+        Assert.Equal(new[] { "k", "arg", "v", "n" }, result.ColumnNames);
+        Assert.Equal(limit ? new long[] { 7 } : [1, 2, 3, 4], result.Select(row => row.GetInt64(3)));
+        Assert.Equal(limit ? 1L : 4L, Assert.Single(Run("RETURN currval('q')")).GetInt64(0));
+    }
+
+    [Fact]
+    public void WildcardDiscoveryHonorsDistinctLimitInTheLeftArm()
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("vary", args =>
+            new() { [Equals(args[0], 3L) ? "unreachable" : "v"] = args[0] }));
+        var result = Run("UNWIND [1,2] AS k CALL { WITH k AS arg WHERE arg=2 UNWIND [1,1,2,3] AS i " +
+            "CALL vary(i) YIELD * RETURN DISTINCT * LIMIT 2 UNION ALL RETURN 42 AS x,7 AS y,99 AS filler } " +
+            "RETURN k,arg,v");
+        Assert.Equal(new long[] { 99, 1, 2, 99 }, result.Select(row => row.GetInt64(2)));
+    }
+
+    [Theory]
     [InlineData("UNION ALL")]
     [InlineData("UNION")]
     public void EnclosingUnionPreservesLimitedLeftWildcardNames(string union)

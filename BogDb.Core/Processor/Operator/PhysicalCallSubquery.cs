@@ -34,6 +34,7 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
     private readonly string? _innerQueryText;
     private readonly bool _isCorrelated;
     private readonly bool _runPerOuterRow;
+    private readonly bool _innerQueryWrites;
     private readonly BogDatabase? _database;
 
     private const string ImportParameterPrefix = "__bogdb_call_import_";
@@ -68,6 +69,7 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
         _outputColumnNames = outputColumnNames;
         _innerQueryText = innerQueryText;
         _isCorrelated = correlatedVariables.Count > 0;
+        _innerQueryWrites = innerQueryWrites;
         _runPerOuterRow = _isCorrelated || innerQueryWrites;
         _database = database;
     }
@@ -294,6 +296,12 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
     private void ResolveInferredNames(ExecutionContext context, string key)
     {
         if (!context.InferredUnionSlots.Contains(key) || _outerExhausted) return;
+        // Future matches can depend on earlier writes from either UNION arm.
+        if (_innerQueryWrites)
+        {
+            while (context.InferredUnionSlots.Contains(key) && BufferNext(context)) { }
+            return;
+        }
         var saved = context.CaptureState();
         try
         {
@@ -301,7 +309,7 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
             {
                 var invocation = CreateInvocation(context, input);
                 _pendingInvocations.Enqueue(invocation);
-                UnionAll.PhysicalYieldUnion.PrepareLeftSchema(invocation.Plan, invocation.Context);
+                invocation.Plan.PrepareYieldSchema(invocation.Context, ulong.MaxValue);
                 foreach (var slot in ExportedWildcards)
                 {
                     var name = slot.VariableName;
@@ -491,13 +499,22 @@ internal sealed class PhysicalCallBranch(PhysicalOperator child, ExecutionState 
 {
     private bool _started;
 
+    private void Start(ExecutionContext context)
+    {
+        if (_started) return;
+        context.RestoreState(input);
+        _started = true;
+    }
+
+    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    {
+        Start(context);
+        child.PrepareYieldSchema(context, rowLimit);
+    }
+
     public override bool GetNextTuple(ExecutionContext context)
     {
-        if (!_started)
-        {
-            context.RestoreState(input);
-            _started = true;
-        }
+        Start(context);
         return child.GetNextTuple(context);
     }
 }

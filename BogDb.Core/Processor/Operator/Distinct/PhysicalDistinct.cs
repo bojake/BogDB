@@ -21,7 +21,26 @@ public sealed class PhysicalDistinct : PhysicalOperator
     {
     }
 
-    public override bool GetNextTuple(ExecutionContext context)
+    private YieldSchemaBuffer? _preparedRows;
+
+    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    {
+        if (rowLimit is 1 or ulong.MaxValue)
+        {
+            Children[0].PrepareYieldSchema(context, rowLimit);
+            return;
+        }
+
+        // A finite limit on distinct rows may consume a different number of inputs.
+        // Run just enough comparisons to reach it and reuse the results when resumed.
+        _preparedRows = new YieldSchemaBuffer(ReadDistinct);
+        _preparedRows.ReadAhead(context, rowLimit);
+    }
+
+    public override bool GetNextTuple(ExecutionContext context) =>
+        _preparedRows?.ReadNext(context) ?? ReadDistinct(context);
+
+    private bool ReadDistinct(ExecutionContext context)
     {
         while (Children[0].GetNextTuple(context))
         {

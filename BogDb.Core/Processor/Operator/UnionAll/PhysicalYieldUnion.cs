@@ -9,21 +9,9 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
     private readonly string[] _leftColumns;
     private readonly string[] _rightColumns;
     private IEnumerator<bool>? _rows;
-    private Queue<ExecutionState>? _preparedLeft;
 
-    // A correlated CALL can inspect the first arm for field names and later
-    // consume those same rows without evaluating the other UNION arms early.
-    internal static void PrepareLeftSchema(PhysicalOperator root, ExecutionContext context)
-    {
-        PhysicalYieldUnion? first = null;
-        while (root is PhysicalYieldUnion or Distinct.PhysicalDistinct or PhysicalCallBranch)
-        {
-            if (root is PhysicalYieldUnion union) first = union;
-            root = root.GetChild(0);
-        }
-        if (first != null)
-            first._preparedLeft ??= BufferBranch(first.GetChild(0), first._leftColumns, context);
-    }
+    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit) =>
+        Children[0].PrepareYieldSchema(context, rowLimit);
 
     internal PhysicalYieldUnion(PhysicalOperator left, PhysicalOperator right, IReadOnlyList<BoundProjectionItem> leftItems,
         IReadOnlyList<BoundProjectionItem> rightItems, uint id) : base(PhysicalOperatorType.UNION_ALL_SCAN, id)
@@ -46,7 +34,7 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
         for (var branch = 0; branch < Children.Count; branch++)
         {
             var slots = branch == 0 ? _leftColumns : _rightColumns;
-            using var rows = ReadBranch(Children[branch], slots, context, branch == 0 ? _preparedLeft : null).GetEnumerator();
+            using var rows = ReadBranch(Children[branch], slots, context).GetEnumerator();
             bool hasRow = rows.MoveNext();
             var source = new YieldProjection(slots, context);
 
@@ -69,17 +57,16 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
         }
     }
 
-    private static IEnumerable<object[]> ReadBranch(PhysicalOperator branch, string[] slots, ExecutionContext context,
-        Queue<ExecutionState>? prepared)
+    private static IEnumerable<object[]> ReadBranch(PhysicalOperator branch, string[] slots, ExecutionContext context)
     {
-        if (prepared == null && !slots.Any(DynamicYieldExpression.IsSlot))
+        if (!slots.Any(DynamicYieldExpression.IsSlot))
         {
             while (branch.GetNextTuple(context))
                 yield return context.CurrentProjectionRow ?? [];
             yield break;
         }
 
-        var rows = prepared ?? BufferBranch(branch, slots, context);
+        var rows = BufferBranch(branch, slots, context);
         while (rows.TryDequeue(out var state))
         {
             context.RestoreState(state);

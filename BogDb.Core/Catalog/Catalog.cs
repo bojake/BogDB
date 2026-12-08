@@ -289,10 +289,13 @@ public sealed class Catalog : IDisposable
             IncrementVersion();
     }
 
-    public ulong CreateTableEntry(Transaction.Transaction transaction, TableCatalogEntry entry, bool isInternal = false)
+    public ulong CreateTableEntry(Transaction.Transaction transaction, TableCatalogEntry entry, bool isInternal = false) =>
+        CreateTableEntry(transaction, entry, isInternal, null);
+
+    internal ulong CreateTableEntry(Transaction.Transaction transaction, TableCatalogEntry entry, bool isInternal, ulong? recordedId)
     {
         var targetSet = isInternal ? _internalTables : _tables;
-        ulong oid = targetSet.CreateEntry(transaction, entry);
+        ulong oid = targetSet.CreateEntry(transaction, entry, recordedId);
         IncrementVersion();
         return oid;
     }
