@@ -74,12 +74,7 @@ public sealed class ResultCollector : PhysicalOperator
         if (!ColumnNames.Any(DynamicYieldExpression.IsSlot)) return types;
 
         foreach (var row in Rows)
-        {
-            for (int i = 0; i < ColumnNames.Count; i++)
-                if (DynamicYieldExpression.IsSlot(ColumnNames[i]) && row[i] is PositionalYieldRow pending)
-                    pending.ResolveNames();
             YieldProjection.ObserveRow(ColumnNames, row, context);
-        }
         var projection = new YieldProjection(ColumnNames, context);
         for (var i = 0; i < Rows.Count; i++)
             Rows[i] = projection.Expand(Rows[i]);

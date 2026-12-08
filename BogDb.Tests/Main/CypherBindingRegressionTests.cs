@@ -758,6 +758,49 @@ public sealed class CypherBindingRegressionTests : IDisposable
     }
 
     [Fact]
+    public void UnionOutputDoesNotOverwriteTheResumingBranchBindings()
+    {
+        SeedThreeNodes();
+        Run("CREATE (:P {id:4})");
+        const string call = "CALL { MATCH (p:P {id:1}) RETURN 0 AS sel,p AS victim UNION ALL " +
+            "MATCH (b:P {id:2}),(sel:P {id:3}),(keeper:P {id:4}) UNWIND [1,2] AS i " +
+            "RETURN b AS x,CASE WHEN i=1 THEN keeper ELSE sel END AS y } ";
+        Assert.Equal(new long[] { 1, 4, 3 }, Run(call + "RETURN victim.id").Select(row => row.GetInt64(0)));
+        Assert.Equal(3L, Assert.Single(Run(call + "DELETE victim RETURN count(*)")).GetInt64(0));
+        Assert.Equal(2L, Assert.Single(Run("MATCH (p:P) RETURN p.id")).GetInt64(0));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WildcardDiscoveryDefersFallbackUntilItsRowIsConsumed(bool limit)
+    {
+        var one = new FunctionRows("one", _ => new() { ["v"] = 8L });
+        _db.FunctionRegistry.Register(one);
+        Run($"CREATE SEQUENCE q START 1 MAXVALUE {(limit ? 1 : 3)}");
+        const string call = "UNWIND [1,2,3] AS k CALL { WITH k AS arg WHERE arg=3 CALL one() YIELD * RETURN * " +
+            "UNION ALL WITH k AS z RETURN nextval('q') AS x,99 AS filler } ";
+        var result = Run(call + (limit ? "WITH * LIMIT 1 RETURN *" : "RETURN k,arg,v"));
+        Assert.Equal(new[] { "k", "arg", "v" }, result.ColumnNames);
+        Assert.Equal(limit ? new long[] { 1 } : [1, 2, 3, 3], result.Select(r => r.GetInt64(1)));
+        Assert.Equal(limit ? new long[] { 99 } : [99, 99, 8, 99], result.Select(r => r.GetInt64(2)));
+        Assert.Equal(limit ? 1L : 3L, Assert.Single(Run("RETURN currval('q')")).GetInt64(0));
+        Assert.Equal(1, one.Invocations);
+    }
+
+    [Theory]
+    [InlineData("UNION ALL")]
+    [InlineData("UNION")]
+    public void EnclosingUnionPreservesLimitedLeftWildcardNames(string union)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        var result = Run("UNWIND [1,2,3] AS k CALL { WITH k AS arg WHERE arg=3 CALL one() YIELD * RETURN * " +
+            $"UNION ALL RETURN 42 AS x,99 AS filler }} RETURN * LIMIT 1 {union} RETURN 0 AS x,0 AS y,0 AS z LIMIT 0");
+        Assert.Equal(new[] { "k", "arg", "v" }, result.ColumnNames);
+        Assert.Equal(99L, Assert.Single(result).GetInt64(2));
+    }
+
+    [Fact]
     public void SpilledSortRestoresCorrelatedUnionWildcardFields()
     {
         using var db = BogDatabase.CreateInMemory(new BogDatabaseOptions().WithBufferPoolSizeBytes(32 * 1024));

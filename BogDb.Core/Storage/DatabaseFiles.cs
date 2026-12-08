@@ -41,7 +41,7 @@ public static class DatabaseFiles
     public static FileStream Open(string path, FileMode mode, FileAccess access, FileShare share,
         int bufferSize = 4096, FileOptions options = FileOptions.None)
     {
-        if (!Relative(path, out var fd, out var name))
+        if (!Relative(path, out var fd, out var name) || name == ".")
             return new FileStream(path, mode, access, share, bufferSize, options);
         const int create = 0x200, exclusive = 0x800, truncate = 0x400, closeOnExec = 0x1000000;
         const int sharedLock = 0x10, exclusiveLock = 0x20, nonBlocking = 0x4;
@@ -81,22 +81,33 @@ public static class DatabaseFiles
                 var parentName = Path.GetDirectoryName(name);
                 int directory = OpenAt(fd, string.IsNullOrEmpty(parentName) ? "." : parentName,
                     closeOnExec | 0x100000, 0); // O_DIRECTORY
+                if (directory < 0 && Marshal.GetLastPInvokeError() is 2 or 20)
+                    throw new DirectoryNotFoundException($"Cannot find the parent directory of '{path}'.");
                 if (directory < 0) throw Error(path);
                 parent = new SafeFileHandle(directory, ownsHandle: true);
                 fd = directory;
                 name = Path.GetFileName(name);
             }
             int opened = OpenAt(fd, name, flags | nonBlocking | ((int)access - 1), 0x1b6); // 0666, filtered by umask
-            if (opened < 0) throw Error(path);
+            if (opened < 0)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                if (error is 2 or 20) // ENOENT or ENOTDIR
+                {
+                    var parentName = Path.GetDirectoryName(name);
+                    if (error == 20 || (!string.IsNullOrEmpty(parentName) && AccessAt(fd, parentName + "/.", 0, 0) != 0))
+                        throw new DirectoryNotFoundException($"Cannot find the parent directory of '{path}'.");
+                    throw new FileNotFoundException($"Cannot find database file '{path}'.", path);
+                }
+                throw Error(path);
+            }
             using var handle = new SafeFileHandle(opened, ownsHandle: true);
             // /dev/fd duplicates the pinned file. The path-based constructor configures
             // the managed I/O strategy and enforces the original append boundary.
             string descriptorPath = $"/dev/fd/{opened}";
             var streamMode = mode == FileMode.Append ? FileMode.Append : FileMode.Open;
             var streamOptions = options & (FileOptions.Asynchronous | FileOptions.RandomAccess | FileOptions.SequentialScan);
-            return parent == null
-                ? new FileStream(descriptorPath, streamMode, access, share, bufferSize, streamOptions)
-                : new DeleteOnCloseStream(descriptorPath, streamMode, access, share, bufferSize, streamOptions, parent, name);
+            return new DescriptorFileStream(descriptorPath, streamMode, access, share, bufferSize, streamOptions, parent, name);
         }
         catch
         {
@@ -105,27 +116,29 @@ public static class DatabaseFiles
         }
     }
 
-    private sealed class DeleteOnCloseStream : FileStream
+    private sealed class DescriptorFileStream : FileStream
     {
         private readonly SafeFileHandle _file;
         private SafeFileHandle? _directory;
         private readonly string _name;
 
-        internal DeleteOnCloseStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize,
-            FileOptions options, SafeFileHandle directory, string name) : base(path, mode, access, share, bufferSize, options)
+        internal DescriptorFileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize,
+            FileOptions options, SafeFileHandle? directory, string name) : base(path, mode, access, share, bufferSize, options)
         {
             _file = SafeFileHandle;
+            Name = $"/dev/fd/{_file.DangerousGetHandle()}";
             _directory = directory;
             _name = name;
         }
 
+        public override string Name { get; }
+
         protected override void Dispose(bool disposing)
         {
             var parent = Interlocked.Exchange(ref _directory, null);
-            if (parent == null) return;
             try
             {
-                if (!_file.IsClosed)
+                if (parent != null && !_file.IsClosed)
                 {
                     int fd = parent.DangerousGetHandle().ToInt32();
                     using var current = new SafeFileHandle(OpenAt(fd, _name, 0x8000 | 0x1000000, 0), true); // O_EVTONLY | O_CLOEXEC
@@ -135,7 +148,7 @@ public static class DatabaseFiles
             }
             finally
             {
-                parent.Dispose();
+                parent?.Dispose();
                 base.Dispose(disposing);
             }
         }

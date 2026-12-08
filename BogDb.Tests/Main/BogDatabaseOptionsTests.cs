@@ -770,6 +770,71 @@ public sealed class BogDatabaseOptionsTests
     }
 
     [Fact]
+    public async Task SwappedTableNamesRecoverWithTheirCommittedSchemas()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var moved = Path.Combine(root, "archive");
+        try
+        {
+            using (var db = BogDatabase.Open(live))
+            using (var conn = new BogConnection(db))
+            {
+                Assert.True(conn.Query("CREATE NODE TABLE A(id INT64,aa STRING,PRIMARY KEY(id))").IsSuccess);
+                Assert.True(conn.Query("CREATE NODE TABLE B(id INT64,bb STRING,PRIMARY KEY(id))").IsSuccess);
+                Assert.True(conn.Query("CREATE (:A {id:1,aa:'apple'})").IsSuccess);
+                Assert.True(conn.Query("CREATE (:B {id:2,bb:'banana'})").IsSuccess);
+            }
+            using var child = StartProcessHost("exit-after-alter", live, "graph-data.bin.tmp", "BEGIN TRANSACTION",
+                "ALTER TABLE A RENAME TO Temp", "ALTER TABLE B RENAME TO A", "ALTER TABLE Temp RENAME TO B", "COMMIT");
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, moved);
+            SeedRecoveryDatabase(live, 33);
+            Directory.Delete(Path.Combine(moved, "graph-data.bin.tmp"));
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(moved, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                using var conn = new BogConnection(db);
+                Assert.Equal("banana", Assert.Single(conn.Query("MATCH (a:A {id:2}) RETURN a.bb")).GetString(0));
+                Assert.Equal("apple", Assert.Single(conn.Query("MATCH (b:B {id:1}) RETURN b.aa")).GetString(0));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false, 11)]
+    [InlineData(true, 22)]
+    public async Task PublicNodeEnumerationMatchesCommittedRecovery(bool recreate, int expected)
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var moved = Path.Combine(root, "archive");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            string[] changes = recreate
+                ? ["CREATE (:P {id:12})", "DROP TABLE P", "CREATE NODE TABLE P(id INT64,PRIMARY KEY(id))",
+                    "CREATE (:P {id:22})", "COMMIT"]
+                : ["CREATE (:P {id:77})", "CREATE NODE TABLE Ghost(id INT64, PRIMARY KEY(id))", "CREATE (:Ghost {id:77})"];
+            using var child = StartProcessHost(["exit-after-alter", live, "graph-data.bin.tmp", "BEGIN TRANSACTION", .. changes]);
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, moved);
+            SeedRecoveryDatabase(live, 33);
+            using var db = BogDatabase.Open(moved, new BogDatabaseOptions().WithReadOnly().WithReadCommittedRecoveryState());
+            using var conn = new BogConnection(db);
+            Assert.Equal((long)expected, Assert.Single(conn.Query("MATCH (n:P) RETURN n.id")).GetInt64(0));
+            Assert.Equal((long)expected, Assert.Single(db.EnumerateNodeRows("P")).Key);
+            Assert.Empty(db.EnumerateNodeRowsWithOffsets("Ghost"));
+            Assert.False(db.TryGetNodeOffset("Ghost", 77L, out _));
+            Assert.False(db.TryGetNodeRowByOffset("Ghost", 0, null, out _));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task RenamedTableRecoveryUpdatesRelationshipEndpoints()
     {
         var root = Directory.CreateTempSubdirectory().FullName;
@@ -979,6 +1044,39 @@ public sealed class BogDatabaseOptionsTests
             {
                 using var file = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, share, 4096, options);
                 Assert.Equal(share.HasFlag(FileShare.Inheritable) ? 0 : 1, GetDescriptorFlags(file.SafeFileHandle, 1)); // F_GETFD
+            }
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task MacRemovableVolumeStreamNameIdentifiesTheOpenFile(string fileSystem) =>
+        CheckFileOnMountedVolume(fileSystem, (path, options) =>
+        {
+            using var stream = DatabaseFiles.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, options);
+            var otherPath = Path.Combine(Path.GetDirectoryName(path)!, "other");
+            using var other = DatabaseFiles.Open(otherPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+            other.Write("other file"u8);
+            other.Flush();
+            Assert.Equal("abcdef", File.ReadAllText(stream.Name));
+            using var reader = new StreamReader(DatabaseFiles.Open(stream.Name, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+            Assert.Equal("abcdef", reader.ReadToEnd());
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task MacRemovableVolumeDistinguishesMissingFilesAndDirectories(string fileSystem) =>
+        CheckFileOnMountedVolume(fileSystem, (path, options) =>
+        {
+            foreach (var mode in new[] { FileMode.Open, FileMode.Truncate })
+            {
+                var missing = path + ".missing";
+                var error = Assert.Throws<FileNotFoundException>(() =>
+                    DatabaseFiles.Open(missing, mode, FileAccess.Write, FileShare.None, 4096, options));
+                Assert.Equal(missing, error.FileName);
+                Assert.Throws<DirectoryNotFoundException>(() =>
+                    DatabaseFiles.Open(Path.Combine(missing, "child"), mode, FileAccess.Write, FileShare.None, 4096, options));
             }
         });
 

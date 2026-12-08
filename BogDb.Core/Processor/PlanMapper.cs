@@ -555,10 +555,7 @@ public sealed class PlanMapper
         if (union.LeftColumns?.Any(item => DynamicYieldExpression.IsSlot(item.ColumnName)) == true ||
             union.RightColumns?.Any(item => DynamicYieldExpression.IsSlot(item.ColumnName)) == true)
             return new PhysicalYieldUnion(left, right, union.LeftColumns ?? [], union.RightColumns ?? [], GetNextOperatorID());
-        return new PhysicalUnionAll(left, right, GetNextOperatorID())
-        {
-            OutputNames = union.LeftColumns?.Select(item => item.ColumnName).ToArray() ?? []
-        };
+        return new PhysicalUnionAll(left, right, GetNextOperatorID());
     }
 
     private PhysicalOperator MapLogicalExpressionsScanToPhysical(LogicalOperator logicalOperator)

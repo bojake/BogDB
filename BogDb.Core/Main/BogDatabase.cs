@@ -1843,26 +1843,17 @@ public class BogDatabase : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
 
-        if (NodeTables.TryGetValue(tableName, out var table))
+        if (!NodeTables.TryGetValue(tableName, out var table)) yield break;
+
+        for (long offset = 0; offset < table.Count; offset++)
         {
-            for (long offset = 0; offset < table.Count; offset++)
-            {
-                var found = transaction is null
-                    ? table.TryGetByOffset(offset, out var nodeId, out var properties)
-                    : table.TryGetByOffset(transaction, offset, out nodeId, out properties);
-                if (!found || properties is null)
-                    continue;
+            var found = transaction is null
+                ? table.TryGetByOffset(offset, out var nodeId, out var properties)
+                : table.TryGetByOffset(transaction, offset, out nodeId, out properties);
+            if (!found || properties is null)
+                continue;
 
-                yield return new NodeRow(nodeId, NormalizeNodePropertiesForRead(tableName, properties), offset);
-            }
-
-            yield break;
-        }
-
-        long persistedOffset = 0;
-        foreach (var row in GraphStore.EnumerateNodes(tableName))
-        {
-            yield return new NodeRow(row.Key, NormalizeNodePropertiesForRead(tableName, row.Value), persistedOffset++);
+            yield return new NodeRow(nodeId, NormalizeNodePropertiesForRead(tableName, properties), offset);
         }
     }
 
@@ -1873,14 +1864,6 @@ public class BogDatabase : IDisposable
 
         if (NodeTables.TryGetValue(tableName, out var table))
             return table.TryGetOffset(nodeId, out offset);
-
-        offset = 0;
-        foreach (var row in GraphStore.EnumerateNodes(tableName))
-        {
-            if (StructuralValueComparer.AreEqual(row.Key, nodeId))
-                return true;
-            offset++;
-        }
 
         offset = -1;
         return false;
@@ -1895,22 +1878,13 @@ public class BogDatabase : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
         row = null;
 
-        if (NodeTables.TryGetValue(tableName, out var table))
-        {
-            var found = transaction is null
-                ? table.TryGetByOffset(offset, out var nodeId, out var properties)
-                : table.TryGetByOffset(transaction, offset, out nodeId, out properties);
-            if (!found || properties is null)
-                return false;
+        if (!NodeTables.TryGetValue(tableName, out var table)) return false;
+        var found = transaction is null
+            ? table.TryGetByOffset(offset, out var nodeId, out var properties)
+            : table.TryGetByOffset(transaction, offset, out nodeId, out properties);
+        if (!found || properties is null) return false;
 
-            row = new NodeRow(nodeId, NormalizeNodePropertiesForRead(tableName, properties), offset);
-            return true;
-        }
-
-        if (!GraphStore.TryGetNodeByOffset(tableName, offset, out var persistedNodeId, out var persistedProperties))
-            return false;
-
-        row = new NodeRow(persistedNodeId, NormalizeNodePropertiesForRead(tableName, persistedProperties), offset);
+        row = new NodeRow(nodeId, NormalizeNodePropertiesForRead(tableName, properties), offset);
         return true;
     }
 
@@ -2054,35 +2028,10 @@ public class BogDatabase : IDisposable
 
     public IEnumerable<KeyValuePair<object, Dictionary<string, object>>> EnumerateNodeRows(string tableName)
     {
-        var orderedIds = new List<object>();
-        var rowsById = new Dictionary<object, Dictionary<string, object>>();
-
-        if (!_isInMemory)
+        foreach (var row in EnumerateVisibleNodeRows(tableName))
         {
-            foreach (var row in GraphStore.EnumerateNodes(tableName))
-            {
-                orderedIds.Add(row.Key);
-                rowsById[row.Key] = NormalizeNodePropertiesForRead(tableName, row.Value);
-            }
-        }
-
-        if (NodeTables.TryGetValue(tableName, out var table))
-        {
-            foreach (var row in table.EnumerateRows())
-            {
-                if (!rowsById.ContainsKey(row.Key))
-                    orderedIds.Add(row.Key);
-                rowsById[row.Key] = NormalizeNodePropertiesForRead(tableName, row.Value);
-            }
-        }
-
-        foreach (var id in orderedIds)
-        {
-            if (rowsById.TryGetValue(id, out var row))
-            {
-                _metricsRegistry.AddNodeReads(1);
-                yield return new KeyValuePair<object, Dictionary<string, object>>(id, row);
-            }
+            _metricsRegistry.AddNodeReads(1);
+            yield return new(row.Key, NormalizeNodePropertiesForRead(tableName, row.Value));
         }
     }
 
@@ -2846,6 +2795,7 @@ public class BogDatabase : IDisposable
         IReadOnlyList<WALRecordBase> replayedWalRecords, long snapshotWalOffset, long graphStart)
     {
         long graphPosition = graphStart;
+        CatalogSnapshotWALRecord? pendingCatalog = null;
         foreach (var record in replayedWalRecords)
         {
             if (record.EndOffset <= snapshotWalOffset) continue;
@@ -2856,8 +2806,15 @@ public class BogDatabase : IDisposable
                 graphPosition = GraphLogReader.ApplyLog(path, nodeTables, relTables, graphLimit, graphPosition, catalog);
             if (record is CatalogSnapshotWALRecord snapshot)
             {
-                using var reader = new BinaryReader(new MemoryStream(snapshot.Catalog));
+                // The snapshot contains the final names for this transaction. Its
+                // remaining graph records must still rename the pre-commit catalog.
+                pendingCatalog = snapshot;
+            }
+            else if (record is CommitWALRecord && pendingCatalog != null)
+            {
+                using var reader = new BinaryReader(new MemoryStream(pendingCatalog.Catalog));
                 catalog = CatalogModel.Deserialize(reader);
+                pendingCatalog = null;
             }
             else if (record is Transaction.CreateCatalogEntryWALRecord createRecord && createRecord.SerializedEntry.Length > 0)
             {

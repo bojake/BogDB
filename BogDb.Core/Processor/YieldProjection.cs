@@ -77,6 +77,7 @@ internal sealed class YieldProjection
         {
             if (!DynamicYieldExpression.IsSlot(slots[i]) || row[i] is not IReadOnlyDictionary<string, object?> map)
                 continue;
+            if (map is PositionalYieldRow pending) pending.ResolveNames();
             if (!context.YieldColumns.TryGetValue(slots[i], out var fields))
                 context.YieldColumns[slots[i]] = fields = new(StringComparer.OrdinalIgnoreCase);
             fields.UnionWith(map.Keys);
