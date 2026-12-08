@@ -22,7 +22,7 @@ internal sealed class YieldProjection
             else if (context.YieldColumns.TryGetValue(slot, out var fields))
                 foreach (var field in fields)
                 {
-                    if (!names.Add(field) && !(context.InferredUnionSlots.Contains(slot) &&
+                    if (!names.Add(field) && !(context.InferredUnionSlots.ContainsKey(slot) &&
                         context.PerRowExports.Any(export => export.VariableName == slot)))
                         throw new InvalidOperationException($"Variable {field} already exists in scope.");
                     Columns.Add(new(i, field, true));

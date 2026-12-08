@@ -45,10 +45,10 @@ public sealed class Limit : PhysicalOperator
         return _limitNumber;
     }
 
-    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    internal override bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit)
     {
         ulong count = Math.Min(rowLimit, GetLimit(context));
-        if (count > 0) _child.PrepareYieldSchema(context, count);
+        return count == 0 || _child.TryPrepareYieldSchema(context, count);
     }
 
     public override bool GetNextTuple(ExecutionContext context)

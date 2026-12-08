@@ -42,11 +42,11 @@ public sealed class Skip : PhysicalOperator
         }
     }
 
-    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    internal override bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit)
     {
         EvaluateSkip(context);
         ulong count = rowLimit + Math.Min(_skipNumber, ulong.MaxValue - rowLimit);
-        _child.PrepareYieldSchema(context, count);
+        return _child.TryPrepareYieldSchema(context, count);
     }
 
     public override bool GetNextTuple(ExecutionContext context)

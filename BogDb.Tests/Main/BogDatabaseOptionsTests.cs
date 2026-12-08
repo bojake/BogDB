@@ -798,6 +798,45 @@ public sealed class BogDatabaseOptionsTests
         finally { Directory.Delete(root, true); }
     }
 
+    [Theory]
+    [InlineData("DROP TABLE P", false)]
+    [InlineData("ALTER TABLE P RENAME TO Old", false)]
+    [InlineData("ALTER TABLE P RENAME TO Old", true)]
+    public async Task RecoveryKeepsTableIdentityAcrossNonTransactionalDdl(string ddl, bool reuseName)
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            SeedRecoveryDatabase(live, 11);
+            bool renamed = ddl.StartsWith("ALTER", StringComparison.Ordinal);
+            var created = !renamed || reuseName ? "P" : "Other";
+            var changes = new List<string> { "BEGIN TRANSACTION", ddl, "ROLLBACK" };
+            // A data-only commit may follow the unlogged rename before any further DDL.
+            if (renamed && reuseName) changes.Add("CREATE (:Old {id:12})");
+            changes.AddRange(["BEGIN TRANSACTION", $"CREATE NODE TABLE {created}(id INT64, PRIMARY KEY(id))",
+                $"CREATE (:{created} {{id:22}})"]);
+            if (renamed && !reuseName) changes.Add("CREATE (:Old {id:12})");
+            changes.Add("COMMIT");
+            using var child = StartProcessHost(["exit-after-alter", live, "graph-data.bin.tmp", .. changes]);
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 77);
+            Directory.Delete(Path.Combine(archive, "graph-data.bin.tmp"));
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                using var conn = new BogConnection(db);
+                Assert.Equal(22L, Assert.Single(conn.Query($"MATCH (p:{created}) RETURN p.id")).GetInt64(0));
+                if (renamed)
+                    Assert.Equal(new long[] { 11, 12 }, conn.Query("MATCH (p:Old) RETURN p.id ORDER BY p.id").Select(row => row.GetInt64(0)));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task RecoveredTableLookupsUseCatalogCasingRules()
     {
@@ -1190,6 +1229,35 @@ public sealed class BogDatabaseOptionsTests
                 Assert.Throws<DirectoryNotFoundException>(() =>
                     DatabaseFiles.Open(Path.Combine(missing, "child"), mode, FileAccess.Write, FileShare.None, 4096, options));
             }
+        });
+
+    [Theory]
+    [InlineData("ExFAT")]
+    [InlineData("MS-DOS FAT32")]
+    public Task LongRemovableVolumePathsSupportCreateAndTruncate(string fileSystem) =>
+        WithMountedVolume(fileSystem, mount =>
+        {
+            using var db = BogDatabase.Open(Path.Combine(mount, "data"));
+            var subdir = Path.Combine(Enumerable.Repeat(new string('d', 190), 5).ToArray());
+            var folder = Path.Combine(db.StoragePath, subdir);
+            DatabaseFiles.CreateDirectory(folder);
+            var file = Path.Combine(folder, new string('f', 46));
+            try
+            {
+                using (var stream = DatabaseFiles.Open(file, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                    stream.Write("original data"u8);
+                Assert.Equal("original data", DatabaseFiles.ReadAllText(file));
+                using (var stream = DatabaseFiles.Open(file, FileMode.Truncate, FileAccess.ReadWrite, FileShare.None))
+                {
+                    Assert.Equal(0, stream.Length);
+                    stream.WriteByte(42);
+                }
+                using var reader = DatabaseFiles.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                Assert.Equal(42, reader.ReadByte());
+                Assert.True(DatabaseFiles.Exists(reader.Name));
+            }
+            finally { DatabaseFiles.Delete(file); }
+            return Task.CompletedTask;
         });
 
     private static Process StartProcessHost(params string[] args)

@@ -2795,37 +2795,117 @@ public class BogDatabase : IDisposable
         IReadOnlyList<WALRecordBase> replayedWalRecords, long snapshotWalOffset, long graphStart)
     {
         long graphPosition = graphStart;
-        CatalogSnapshotWALRecord? pendingCatalog = null;
-        foreach (var record in replayedWalRecords)
+        bool changedCatalog = false;
+        long previousCatalogPosition = graphStart;
+        int start = 0;
+        CatalogSnapshotWALRecord? snapshot = null;
+        for (int i = 0; i < replayedWalRecords.Count; i++)
         {
-            if (record.EndOffset <= snapshotWalOffset) continue;
-            // Apply complete graph records in WAL order. A DROP and a CREATE can
-            // reuse a name even within a single explicitly committed transaction.
-            long graphLimit = record is CommitWALRecord commit ? commit.GraphLogCommittedOffset : record.PriorGraphWriteLimit;
-            if (graphLimit > graphPosition)
-                graphPosition = GraphLogReader.ApplyLog(path, nodeTables, relTables, graphLimit, graphPosition, catalog);
-            if (record is CatalogSnapshotWALRecord snapshot)
+            var record = replayedWalRecords[i];
+            if (record.EndOffset <= snapshotWalOffset)
             {
-                // The snapshot contains the final names for this transaction. Its
-                // remaining graph records must still rename the pre-commit catalog.
-                pendingCatalog = snapshot;
+                start = i + 1;
+                continue;
             }
-            else if (record is CommitWALRecord && pendingCatalog != null)
+            if (record is CatalogSnapshotWALRecord next) snapshot = next;
+            if (record is not CommitWALRecord commit) continue;
+
+            CatalogModel? final = null;
+            if (snapshot != null)
             {
-                using var reader = new BinaryReader(new MemoryStream(pendingCatalog.Catalog));
-                catalog = CatalogModel.Deserialize(reader);
-                pendingCatalog = null;
+                using var reader = new BinaryReader(new MemoryStream(snapshot.Catalog));
+                final = CatalogModel.Deserialize(reader);
+                AlignCheckpointTables(path, previousCatalogPosition, graphPosition, commit.GraphLogCommittedOffset, catalog, final, nodeTables, relTables);
             }
-            else if (record is Transaction.CreateCatalogEntryWALRecord createRecord && createRecord.SerializedEntry.Length > 0)
+            for (int j = start; j <= i; j++)
             {
-                ApplyCreatedTableRecord(catalog, nodeTables, relTables, createRecord);
+                var change = replayedWalRecords[j];
+                long limit = change is CommitWALRecord ? commit.GraphLogCommittedOffset : change.PriorGraphWriteLimit;
+                if (limit > graphPosition)
+                    graphPosition = GraphLogReader.ApplyLog(path, nodeTables, relTables, limit, graphPosition,
+                        final == null ? catalog : null);
+                if (change is CreateCatalogEntryWALRecord created && created.SerializedEntry.Length > 0)
+                {
+                    if (final == null) ApplyCreatedTableRecord(catalog, nodeTables, relTables, created);
+                    else ResetRecoveredTable(created.ReadEntry(), nodeTables, relTables);
+                }
+                else if (final == null && change is DropCatalogEntryWALRecord dropped)
+                    ApplyDroppedTableRecord(catalog, nodeTables, relTables, dropped.EntryId);
             }
-            else if (record is Transaction.DropCatalogEntryWALRecord dropRecord)
+            if (final != null)
             {
-                ApplyDroppedTableRecord(catalog, nodeTables, relTables, dropRecord.EntryId);
+                // A later CREATE always resets the name. At commit only the surviving incarnations remain.
+                foreach (var name in nodeTables.Keys.Where(n => final.GetTableCatalogEntry(null, n) is not BogDb.Core.Catalog.NodeTableCatalogEntry).ToArray())
+                    nodeTables.Remove(name);
+                foreach (var name in relTables.Keys.Where(n => final.GetTableCatalogEntry(null, n) is not BogDb.Core.Catalog.RelGroupCatalogEntry).ToArray())
+                    relTables.Remove(name);
+                foreach (var entry in final.GetTablesForRecovery())
+                {
+                    if (entry is BogDb.Core.Catalog.NodeTableCatalogEntry && !nodeTables.ContainsKey(entry.Name))
+                        nodeTables.Add(entry.Name, new NodeTableData());
+                    else if (entry is BogDb.Core.Catalog.RelGroupCatalogEntry rel)
+                    {
+                        if (!relTables.TryGetValue(rel.Name, out var data))
+                            relTables[rel.Name] = data = new RelTableData(rel.SrcTableName, rel.DstTableName);
+                        SyncRelTableEndpoints(data, rel);
+                    }
+                }
+                catalog = final;
+                previousCatalogPosition = graphPosition;
+                changedCatalog = true;
             }
+            start = i + 1;
+            snapshot = null;
         }
-        return graphPosition > graphStart;
+        return changedCatalog || graphPosition > graphStart;
+    }
+
+    // Non-transactional DDL survives a rollback in memory even when rollback removes its log records.
+    // Identify surviving checkpoint rows by OID. Undo the logged renames on paper to find the names
+    // those rows had immediately before this transaction, then replay its graph writes in order.
+    private static void AlignCheckpointTables(string path, long previousCatalogPosition, long start, long end, CatalogModel previous, CatalogModel final,
+        Dictionary<string, NodeTableData> nodes, Dictionary<string, RelTableData> rels)
+    {
+        var oldTables = previous.GetTablesForRecovery().ToDictionary(e => e.TableID);
+        var origins = final.GetTablesForRecovery()
+            .Where(e => oldTables.ContainsKey(e.TableID)).ToDictionary(e => e.Name, e => oldTables[e.TableID], StringComparer.OrdinalIgnoreCase);
+        if (origins.Count > 0 && end > start)
+        {
+            var renames = new List<(string From, string To)>();
+            GraphLogReader.ReadRange(path, start, end, record =>
+            {
+                if (record.Type == GraphLogRecordType.RenameTable) renames.Add((record.TableName, (string)record.Id));
+            });
+            for (int i = renames.Count - 1; i >= 0; i--)
+                if (origins.Remove(renames[i].To, out var entry)) origins[renames[i].From] = entry;
+        }
+
+        void Rebind<T>(Dictionary<string, T> tables)
+        {
+            var retained = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, entry) in origins)
+                if (tables.TryGetValue(entry.Name, out var data)) retained[name] = data;
+            // Older graph-only transactions may have introduced rows before a catalog snapshot.
+            foreach (var (name, data) in tables)
+                if (!previous.ContainsTable(null, name)) retained.TryAdd(name, data);
+            tables.Clear();
+            foreach (var (name, data) in retained) tables.Add(name, data);
+        }
+
+        Rebind(nodes);
+        Rebind(rels);
+
+        // Older writers could commit DML under the new name before logging any catalog snapshot.
+        // Replay those operations onto the original rows, including deletes with no standalone row image.
+        if (previousCatalogPosition < start)
+        {
+            var newlyNamed = origins.Keys.Where(name => !previous.ContainsTable(null, name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (newlyNamed.Count > 0)
+                GraphLogReader.ReadRange(path, previousCatalogPosition, start, record =>
+                {
+                    if (newlyNamed.Contains(record.TableName)) GraphLogFormat.Apply(record, nodes, rels);
+                });
+        }
     }
 
     private static long GetMaxCommittedGraphLogOffset(IReadOnlyList<WALRecordBase> replayedWalRecords)
@@ -3174,13 +3254,29 @@ public class BogDatabase : IDisposable
     private static void CreateRecoveredTable(CatalogModel catalog, Dictionary<string, NodeTableData> nodeTables,
         Dictionary<string, RelTableData> relTables, BogDb.Core.Catalog.CatalogEntry entry, bool isInternal, ulong? recordedId)
     {
-        if (entry is not BogDb.Core.Catalog.TableCatalogEntry tableEntry || catalog.ContainsTable(null, entry.Name))
-            return;
+        if (entry is not BogDb.Core.Catalog.TableCatalogEntry tableEntry) return;
+        if (catalog.GetTableCatalogEntry(null, entry.Name) is { } existing)
+        {
+            if (recordedId == null || existing.TableID == recordedId) return;
+            ApplyDroppedTableRecord(catalog, nodeTables, relTables, existing.TableID);
+        }
         catalog.CreateTableEntry(Transaction.Transaction.DUMMY_TRANSACTION, tableEntry, isInternal, recordedId);
+        ResetRecoveredTable(entry, nodeTables, relTables);
+    }
+
+    private static void ResetRecoveredTable(BogDb.Core.Catalog.CatalogEntry entry,
+        Dictionary<string, NodeTableData> nodeTables, Dictionary<string, RelTableData> relTables)
+    {
         if (entry is BogDb.Core.Catalog.NodeTableCatalogEntry)
+        {
+            relTables.Remove(entry.Name);
             nodeTables[entry.Name] = new NodeTableData();
+        }
         else if (entry is BogDb.Core.Catalog.RelGroupCatalogEntry relGroup)
+        {
+            nodeTables.Remove(entry.Name);
             relTables[entry.Name] = new RelTableData(relGroup.SrcTableName, relGroup.DstTableName);
+        }
     }
 
     private static void BackfillRelTableMetadata(
@@ -3201,7 +3297,7 @@ public class BogDatabase : IDisposable
         CatalogModel catalog,
         Dictionary<string, NodeTableData> nodeTables,
         Dictionary<string, RelTableData> relTables,
-        uint tableId)
+        ulong tableId)
     {
         var entry = catalog.GetTableCatalogEntryByOID(tableId);
         if (entry is null)

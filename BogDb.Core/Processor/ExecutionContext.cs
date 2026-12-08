@@ -26,7 +26,14 @@ public class ExecutionContext
     internal QueryMetricsContext? QueryMetrics { get; set; }
     internal Dictionary<string, HashSet<string>> YieldColumns { get; } = new();
     internal IReadOnlyList<Binder.DynamicYieldExpression> PerRowExports { get; set; } = [];
-    internal HashSet<string> InferredUnionSlots { get; } = new();
+    // Index of the UNION arm supplying a provisional wildcard schema (zero is the first arm).
+    internal Dictionary<string, int> InferredUnionSlots { get; } = new();
+    // A positional fallback already supplies the required width. Once the actual names
+    // fill it, any remaining rows and their scalar expressions can wait for normal consumption.
+    internal Dictionary<string, int>? RequestedYieldWidths { get; set; }
+    internal bool HasRequestedYieldColumns => RequestedYieldWidths != null && RequestedYieldWidths.All(pair =>
+        YieldColumns.TryGetValue(pair.Key, out var fields) && fields.Count >= pair.Value && !InferredUnionSlots.ContainsKey(pair.Key));
+    internal int SchemaArmLimit { get; set; } = int.MaxValue;
     internal Dictionary<string, Func<bool>> AdvanceYieldSources { get; } = new();
     internal Dictionary<IReadOnlyList<Binder.BoundProjectionItem>, int> UnionMinimumWidths { get; } = new();
 

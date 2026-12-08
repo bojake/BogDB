@@ -44,9 +44,9 @@ public sealed class PhysicalTopK : PhysicalOperator
     private long GetLimit(ExecutionContext context) =>
         _limit ??= TypeCoercionHelper.ToInt64(ExpressionExecutionHelper.Evaluate(_limitExpression, context));
 
-    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    internal override bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit)
     {
-        if (GetLimit(context) > 0) Children[0].PrepareYieldSchema(context, ulong.MaxValue);
+        return GetLimit(context) <= 0 || Children[0].TryPrepareYieldSchema(context, ulong.MaxValue);
     }
 
     public override bool GetNextTuple(ExecutionContext context)

@@ -10,8 +10,25 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
     private readonly string[] _rightColumns;
     private IEnumerator<bool>? _rows;
 
-    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit) =>
-        Children[0].PrepareYieldSchema(context, rowLimit);
+    internal override int UnionArmCount => Children[0].UnionArmCount + Children[1].UnionArmCount;
+
+    internal override bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    {
+        Children[0].TryPrepareYieldSchema(context, rowLimit);
+        int leftCount = Children[0].UnionArmCount;
+        if (leftCount >= context.SchemaArmLimit || new YieldProjection(_leftColumns, context).IsResolved) return true;
+
+        int limit = context.SchemaArmLimit;
+        try
+        {
+            context.SchemaArmLimit -= leftCount;
+            Children[1].TryPrepareYieldSchema(context, rowLimit);
+            var right = new YieldProjection(_rightColumns, context);
+            if (right.IsResolved) InferEmptyLeftSchema(right, context);
+        }
+        finally { context.SchemaArmLimit = limit; }
+        return true;
+    }
 
     internal PhysicalYieldUnion(PhysicalOperator left, PhysicalOperator right, IReadOnlyList<BoundProjectionItem> leftItems,
         IReadOnlyList<BoundProjectionItem> rightItems, uint id) : base(PhysicalOperatorType.UNION_ALL_SCAN, id)
@@ -105,7 +122,7 @@ internal sealed class PhysicalYieldUnion : PhysicalOperator
         int before = new YieldProjection(_leftColumns[..index], context).Columns.Count;
         int after = new YieldProjection(_leftColumns[(index + 1)..], context).Columns.Count;
         var wildcard = (DynamicYieldExpression)_leftItems[index].Expression;
-        context.InferredUnionSlots.Add(slot);
+        context.InferredUnionSlots[slot] = Children[0].UnionArmCount;
         var names = source.Columns.Skip(before).Take(source.Columns.Count - before - after).Select(column => column.Name);
         if (context.PerRowExports.Contains(wildcard))
             context.YieldColumns[slot] = names.ToHashSet(StringComparer.OrdinalIgnoreCase);

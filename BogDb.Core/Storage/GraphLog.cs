@@ -162,6 +162,17 @@ internal static class GraphLogReader
         Dictionary<string, RelTableData> relTables,
         long maxOffset, long startOffset = 0, Catalog.Catalog? catalog = null)
     {
+        return ReadRange(dbPath, startOffset, maxOffset, record =>
+        {
+            if (record.Type == GraphLogRecordType.RenameTable && catalog?.ContainsTable(null, record.TableName) == true &&
+                !catalog.ContainsTable(null, (string)record.Id))
+                catalog.RenameTableEntry(Transaction.Transaction.DUMMY_TRANSACTION, record.TableName, (string)record.Id);
+            GraphLogFormat.Apply(record, nodeTables, relTables);
+        });
+    }
+
+    internal static long ReadRange(string dbPath, long startOffset, long maxOffset, Action<GraphLogRecord> apply)
+    {
         var logPath = Path.Combine(dbPath, "graph-log.bin");
         if (!DatabaseFiles.Exists(logPath)) return startOffset;
 
@@ -174,13 +185,8 @@ internal static class GraphLogReader
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         while (stream.Position < readLimit)
         {
-            if (!GraphLogFormat.TryReadRecord(reader, out var record))
-                break;
-
-            if (record.Type == GraphLogRecordType.RenameTable && catalog?.ContainsTable(null, record.TableName) == true &&
-                !catalog.ContainsTable(null, (string)record.Id))
-                catalog.RenameTableEntry(Transaction.Transaction.DUMMY_TRANSACTION, record.TableName, (string)record.Id);
-            GraphLogFormat.Apply(record, nodeTables, relTables);
+            if (!GraphLogFormat.TryReadRecord(reader, out var record)) break;
+            apply(record);
         }
         return stream.Position;
     }

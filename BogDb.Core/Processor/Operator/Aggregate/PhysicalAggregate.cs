@@ -61,8 +61,11 @@ public sealed class PhysicalAggregate : PhysicalOperator
 
     private YieldSchemaBuffer? _preparedInput;
 
-    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit) =>
+    internal override bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    {
         _preparedInput = YieldSchemaBuffer.PrepareInput(Children[0], context, ulong.MaxValue);
+        return true;
+    }
 
     private bool ReadInput(ExecutionContext context) =>
         _preparedInput?.ReadNext(context) ?? Children[0].GetNextTuple(context);

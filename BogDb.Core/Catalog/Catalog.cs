@@ -106,6 +106,9 @@ public sealed class Catalog : IDisposable
         return null;
     }
 
+    internal IEnumerable<TableCatalogEntry> GetTablesForRecovery() =>
+        _tables.GetEntries().Concat(_internalTables.GetEntries()).OfType<TableCatalogEntry>();
+
     public IEnumerable<TableCatalogEntry> GetNodeTableEntries()
     {
         foreach (var entry in _tables.GetEntries())

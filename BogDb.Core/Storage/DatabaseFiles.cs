@@ -76,28 +76,23 @@ public static class DatabaseFiles
         SafeFileHandle? parent = null;
         try
         {
-            if (options.HasFlag(FileOptions.DeleteOnClose))
-            {
-                // Open and unlink relative to the same parent, even when this
-                // stream outlives its database or the directory gets renamed.
-                var parentName = Path.GetDirectoryName(name);
-                int directory = OpenAt(fd, string.IsNullOrEmpty(parentName) ? "." : parentName,
-                    closeOnExec | 0x100000, 0); // O_DIRECTORY
-                if (directory < 0 && Marshal.GetLastPInvokeError() is 2 or 20)
-                    throw new DirectoryNotFoundException($"Cannot find the parent directory of '{path}'.");
-                if (directory < 0) throw Error(path);
-                parent = new SafeFileHandle(directory, ownsHandle: true);
-                fd = directory;
-                name = Path.GetFileName(name);
-            }
+            // Keep a usable relative name even if Darwin cannot reconstruct the absolute path.
+            var parentName = Path.GetDirectoryName(name);
+            int directory = OpenAt(fd, string.IsNullOrEmpty(parentName) ? "." : parentName,
+                closeOnExec | 0x100000, 0); // O_DIRECTORY
+            if (directory < 0 && Marshal.GetLastPInvokeError() is 2 or 20)
+                throw new DirectoryNotFoundException($"Cannot find the parent directory of '{path}'.");
+            if (directory < 0) throw Error(path);
+            parent = new SafeFileHandle(directory, ownsHandle: true);
+            fd = directory;
+            name = Path.GetFileName(name);
             int opened = OpenAt(fd, name, flags | nonBlocking | ((int)access - 1), 0x1b6); // 0666, filtered by umask
             if (opened < 0)
             {
                 int error = Marshal.GetLastPInvokeError();
                 if (error is 2 or 20) // ENOENT or ENOTDIR
                 {
-                    var parentName = Path.GetDirectoryName(name);
-                    if (error == 20 || (!string.IsNullOrEmpty(parentName) && AccessAt(fd, parentName + "/.", 0, 0) != 0))
+                    if (error == 20)
                         throw new DirectoryNotFoundException($"Cannot find the parent directory of '{path}'.");
                     throw new FileNotFoundException($"Cannot find database file '{path}'.", path);
                 }
@@ -111,8 +106,15 @@ public static class DatabaseFiles
             var streamOptions = options & (FileOptions.Asynchronous | FileOptions.RandomAccess | FileOptions.SequentialScan);
             // Reopening /dev/fd/N duplicates the open file description, including its flock.
             // Publish a filesystem pathname so callers get an independent open.
-            string filePath = ResolveFileName(handle) ?? throw Error(path);
-            return new DescriptorFileStream(descriptorPath, filePath, streamMode, access, share, bufferSize, streamOptions, parent, name);
+            string? resolved = ResolveFileName(handle);
+            string filePath = resolved ?? $"/dev/fd/{directory}/{name}";
+            bool deleteOnClose = options.HasFlag(FileOptions.DeleteOnClose);
+            if (resolved != null && !deleteOnClose)
+            {
+                parent.Dispose();
+                parent = null;
+            }
+            return new DescriptorFileStream(descriptorPath, filePath, streamMode, access, share, bufferSize, streamOptions, parent, deleteOnClose, name);
         }
         catch
         {
@@ -133,14 +135,16 @@ public static class DatabaseFiles
         private readonly SafeFileHandle _file;
         private SafeFileHandle? _directory;
         private readonly string _name;
+        private readonly bool _deleteOnClose;
         private string _filePath;
 
         internal DescriptorFileStream(string path, string filePath, FileMode mode, FileAccess access, FileShare share, int bufferSize,
-            FileOptions options, SafeFileHandle? directory, string name) : base(path, mode, access, share, bufferSize, options)
+            FileOptions options, SafeFileHandle? directory, bool deleteOnClose, string name) : base(path, mode, access, share, bufferSize, options)
         {
             _file = SafeFileHandle;
             _filePath = filePath;
             _directory = directory;
+            _deleteOnClose = deleteOnClose;
             _name = name;
         }
 
@@ -163,7 +167,7 @@ public static class DatabaseFiles
             var parent = Interlocked.Exchange(ref _directory, null);
             try
             {
-                if (parent != null && !_file.IsClosed)
+                if (_deleteOnClose && parent != null && !_file.IsClosed)
                 {
                     int fd = parent.DangerousGetHandle().ToInt32();
                     using var current = new SafeFileHandle(OpenAt(fd, _name, 0x8000 | 0x1000000, 0), true); // O_EVTONLY | O_CLOEXEC

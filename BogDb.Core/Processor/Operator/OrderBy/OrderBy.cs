@@ -49,8 +49,8 @@ public sealed class OrderBy : PhysicalOperator
         _isAscending = isAscending;
     }
 
-    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit) =>
-        _child.PrepareYieldSchema(context, ulong.MaxValue);
+    internal override bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit) =>
+        _child.TryPrepareYieldSchema(context, ulong.MaxValue);
 
     public override bool GetNextTuple(ExecutionContext context)
     {

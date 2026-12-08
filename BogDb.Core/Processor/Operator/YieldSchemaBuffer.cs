@@ -8,11 +8,7 @@ internal sealed class YieldSchemaBuffer(Func<ExecutionContext, bool> read)
 
     internal static YieldSchemaBuffer? PrepareInput(PhysicalOperator input, ExecutionContext context, ulong rowLimit)
     {
-        if (input is Projection.PhysicalProjection or Aggregate.PhysicalAggregate)
-        {
-            input.PrepareYieldSchema(context, rowLimit);
-            return null;
-        }
+        if (input.TryPrepareYieldSchema(context, rowLimit)) return null;
         var buffer = new YieldSchemaBuffer(input.GetNextTuple);
         buffer.ReadAhead(context, rowLimit);
         return buffer;
@@ -24,6 +20,7 @@ internal sealed class YieldSchemaBuffer(Func<ExecutionContext, bool> read)
         {
             if (read(context)) _rows.Enqueue(context.CaptureState());
             else _exhausted = true;
+            if (context.HasRequestedYieldColumns) break;
         }
     }
 

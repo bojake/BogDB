@@ -21,20 +21,52 @@ public sealed class PhysicalDistinct : PhysicalOperator
     {
     }
 
-    private YieldSchemaBuffer? _preparedRows;
+    internal override int UnionArmCount => Children[0].UnionArmCount;
 
-    internal override void PrepareYieldSchema(ExecutionContext context, ulong rowLimit)
+    private YieldSchemaBuffer? _preparedRows;
+    private Queue<Projection.PhysicalProjection.PreparedRow>? _preparedInputs;
+
+    internal override bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit)
     {
         if (rowLimit is 1 or ulong.MaxValue)
         {
-            Children[0].PrepareYieldSchema(context, rowLimit);
-            return;
+            return Children[0].TryPrepareYieldSchema(context, rowLimit);
+        }
+
+        if (Children[0] is Projection.PhysicalProjection projection)
+        {
+            // Different known columns prove rows distinct. Only ties can require the
+            // deferred expressions to determine how far a bounded DISTINCT reads.
+            _preparedInputs = new();
+            var partialKeys = new HashSet<DistinctKey>(DistinctKeyComparer.Instance);
+            var fullKeys = new HashSet<DistinctKey>(DistinctKeyComparer.Instance);
+            var undecided = new Queue<Projection.PhysicalProjection.PreparedRow>();
+            while (projection.ReadForDiscovery(context, []) is { } candidate)
+            {
+                _preparedInputs.Enqueue(candidate);
+                if (context.HasRequestedYieldColumns) break;
+                partialKeys.Add(DistinctKey.FromContext(context, WildcardSlots));
+                if ((ulong)partialKeys.Count >= rowLimit) break;
+
+                undecided.Enqueue(candidate);
+                if ((ulong)fullKeys.Count + (ulong)undecided.Count < rowLimit) continue;
+                // The known keys give a lower bound. At this point the full keys could
+                // reach the limit, so resolve the outstanding ties in input order.
+                while (undecided.TryDequeue(out var row))
+                {
+                    context.RestoreState(row.Complete());
+                    fullKeys.Add(DistinctKey.FromContext(context, WildcardSlots));
+                }
+                if ((ulong)fullKeys.Count >= rowLimit) break;
+            }
+            return true;
         }
 
         // A finite limit on distinct rows may consume a different number of inputs.
         // Run just enough comparisons to reach it and reuse the results when resumed.
         _preparedRows = new YieldSchemaBuffer(ReadDistinct);
         _preparedRows.ReadAhead(context, rowLimit);
+        return true;
     }
 
     public override bool GetNextTuple(ExecutionContext context) =>
@@ -42,7 +74,7 @@ public sealed class PhysicalDistinct : PhysicalOperator
 
     private bool ReadDistinct(ExecutionContext context)
     {
-        while (Children[0].GetNextTuple(context))
+        while (ReadInput(context))
         {
             var key = DistinctKey.FromContext(context, WildcardSlots);
             if (_seen.Add(key))
@@ -50,6 +82,13 @@ public sealed class PhysicalDistinct : PhysicalOperator
             // duplicate — skip and pull next
         }
         return false;
+    }
+
+    private bool ReadInput(ExecutionContext context)
+    {
+        if (_preparedInputs == null || !_preparedInputs.TryDequeue(out var row)) return Children[0].GetNextTuple(context);
+        context.RestoreState(row.Complete());
+        return true;
     }
 
     private enum DistinctKeyKind : byte

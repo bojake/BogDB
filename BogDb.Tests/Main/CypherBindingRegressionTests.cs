@@ -820,6 +820,56 @@ public sealed class CypherBindingRegressionTests : IDisposable
         Assert.Equal(limit ? 1L : 4L, Assert.Single(Run("RETURN currval('q')")).GetInt64(0));
     }
 
+    [Theory]
+    [InlineData("[1,2,3]")]
+    [InlineData("[3,2,1]")]
+    public void CorrelatedUnionUsesEarliestObservedWildcardArm(string order)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        _db.FunctionRegistry.Register(new FunctionRows("other", _ => new() { ["w"] = 1L }));
+        string call = $"UNWIND {order} AS k CALL {{ WITH k AS arg WHERE arg=0 CALL one() YIELD * RETURN * " +
+            "UNION ALL WITH k AS z WHERE z=3 CALL other() YIELD * RETURN * UNION ALL RETURN 42 AS x,99 AS filler } ";
+        var rows = Run(call + "RETURN * ORDER BY k,arg");
+        Assert.Equal(new[] { "k", "arg", "w" }, rows.ColumnNames);
+        Assert.Equal(new long[] { 99, 99, 1, 99 }, Run(call + "RETURN k,arg,w ORDER BY k,arg").Select(r => r.GetInt64(2)));
+        Assert.Equal(rows.ColumnNames, Run(call + "WITH * LIMIT 1 RETURN *").ColumnNames);
+    }
+
+    [Theory]
+    [InlineData("RETURN DISTINCT *,nextval('q') AS n LIMIT 2")]
+    [InlineData("WITH *,nextval('q') AS n LIMIT 1 RETURN *")]
+    [InlineData("WITH *,nextval('q') AS n ORDER BY arg RETURN *")]
+    [InlineData("WITH *,nextval('q') AS n WHERE arg=3 RETURN *")]
+    [InlineData("WITH *,nextval('q') AS n WHERE arg=3 RETURN * LIMIT 2")]
+    public void WildcardModifiersDeferUnconsumedExpressions(string projection)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run("CREATE SEQUENCE q START 1 MAXVALUE 1");
+        Run("RETURN nextval('q')");
+        // Identical input rows also exercise DISTINCT when its complete keys contain a volatile scalar.
+        string call = "UNWIND [1,2,3] AS k CALL { WITH k AS arg WHERE arg=3 UNWIND [1,1] AS i WITH arg CALL one() YIELD * " + projection +
+            " UNION ALL RETURN 42 AS x,99 AS filler,7 AS n } ";
+        var result = Run(call + "WITH * LIMIT 1 RETURN *");
+        Assert.Equal(new[] { "k", "arg", "v", "n" }, result.ColumnNames);
+        Assert.Equal(7L, Assert.Single(result).GetInt64(3));
+        Assert.Contains("maximum value", _conn.Query(call + "RETURN *").ErrorMessage);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WildcardDiscoveryDefersUnimportedOuterColumns(bool limited)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run($"CREATE SEQUENCE q START 1 MAXVALUE {(limited ? 1 : 3)}");
+        var result = Run("UNWIND [1,2,3] AS k WITH k,nextval('q') AS issued CALL { " +
+            "WITH k AS arg WHERE arg=3 CALL one() YIELD * RETURN * UNION ALL RETURN 42 AS x,99 AS filler } " +
+            (limited ? "WITH * LIMIT 1 RETURN *" : "RETURN k,issued,arg,v"));
+        Assert.Equal(new[] { "k", "issued", "arg", "v" }, result.ColumnNames);
+        Assert.Equal(limited ? new long[] { 1 } : [1, 2, 3, 3], result.Select(row => row.GetInt64(1)));
+        Assert.Equal(limited ? 1L : 3L, Assert.Single(Run("RETURN currval('q')")).GetInt64(0));
+    }
+
     [Fact]
     public void WildcardDiscoveryHonorsDistinctLimitInTheLeftArm()
     {

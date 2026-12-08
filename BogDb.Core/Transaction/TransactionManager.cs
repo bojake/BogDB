@@ -26,6 +26,7 @@ namespace BogDb.Core.Transaction
 
         private readonly Action<Transaction>? _discardRecoveryArtifacts;
         private readonly Catalog.Catalog? _catalog;
+        private bool _rolledBackCatalogChanges;
 
         public TransactionManager(StorageManager storageManager) : this(storageManager, null) { }
 
@@ -104,7 +105,7 @@ namespace BogDb.Core.Transaction
                     {
                         _storageManager.EnsureDirectoryOwnership();
                         if (transaction.IsWriteTransaction() && !_storageManager.IsInMemory &&
-                            _catalog != null && transaction.CatalogVersionAtStart != _catalog.Version)
+                            _catalog != null && (_rolledBackCatalogChanges || transaction.CatalogVersionAtStart != _catalog.Version))
                             _storageManager.GetWAL().LogCatalogSnapshot(_catalog.SerializeToBytes());
                         _lastTimestamp++;
                         transaction.Commit(_lastTimestamp);
@@ -112,6 +113,7 @@ namespace BogDb.Core.Transaction
                         _storageManager.GetWAL().LogAndFlushCommit(
                             transaction,
                             _storageManager.GetGraphLogFileSize());
+                        if (transaction.IsWriteTransaction()) _rolledBackCatalogChanges = false;
                         
                         var shouldCheckpoint = transaction.ForceCheckpoint; // Emulate Checkpointer::canAutoCheckpoint
                         
@@ -147,7 +149,12 @@ namespace BogDb.Core.Transaction
                         transaction.Rollback();
                         transaction.RollbackVersionedChanges();
                         if (transaction.IsWriteTransaction())
+                        {
+                            // DDL is non-transactional, but truncating this transaction removes its WAL.
+                            // Include the surviving catalog in the next durable write, even a data-only one.
+                            _rolledBackCatalogChanges |= _catalog != null && transaction.CatalogVersionAtStart != _catalog.Version;
                             _discardRecoveryArtifacts?.Invoke(transaction);
+                        }
                         ClearTransactionNoLock(transaction.ID);
                         break;
                     }

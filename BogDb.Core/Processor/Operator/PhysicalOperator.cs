@@ -42,7 +42,9 @@ public abstract class PhysicalOperator
 
     // Per-row UNION name discovery follows the first arm to its wildcard source.
     // A terminal projection can discover names without evaluating its output expressions.
-    internal virtual void PrepareYieldSchema(ExecutionContext context, ulong rowLimit) { }
+    internal virtual bool TryPrepareYieldSchema(ExecutionContext context, ulong rowLimit) => false;
+
+    internal virtual int UnionArmCount => 1;
 
     public PhysicalOperator GetChild(int index) => Children[index];
 
