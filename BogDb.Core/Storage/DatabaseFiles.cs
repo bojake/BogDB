@@ -7,12 +7,14 @@ using Microsoft.Win32.SafeHandles;
 namespace BogDb.Core.Storage;
 
 /// <summary>File operations beneath an open database's StoragePath. On macOS filesystems
-/// without volfs lookup, the /dev/fd root identifies the retained directory descriptor.</summary>
+/// without volfs lookup, the /dev/fd root identifies the retained directory descriptor.
+/// A published name for a file beyond Darwin's path limit is process-local and belongs
+/// to the lifetime of the stream that supplied it.</summary>
 public static class DatabaseFiles
 {
     // Darwin can duplicate a bare /dev/fd/N through System.IO. For BogDB reopens
     // retain the directory too, so each caller acquires its own description and flock.
-    private static readonly ConcurrentDictionary<int, WeakReference<DescriptorFileStream>> PublishedHandles = new();
+    private static readonly ConcurrentDictionary<string, WeakReference<DescriptorFileStream>> PublishedHandles = new();
 
     [StructLayout(LayoutKind.Sequential)]
     private struct AttributeList
@@ -70,14 +72,10 @@ public static class DatabaseFiles
     public static FileStream Open(string path, FileMode mode, FileAccess access, FileShare share,
         int bufferSize = 4096, FileOptions options = FileOptions.None)
     {
-        if (!Relative(path, out var fd, out var name))
+        if (PublishedHandles.TryGetValue(path, out var weak) && weak.TryGetTarget(out var published))
+            return published.Reopen(mode, access, share, bufferSize, options);
+        if (!Relative(path, out var fd, out var name) || name == ".")
             return new FileStream(path, mode, access, share, bufferSize, options);
-        if (name == ".")
-        {
-            if (PublishedHandles.TryGetValue(fd, out var weak) && weak.TryGetTarget(out var published))
-                return published.Reopen(mode, access, share, bufferSize, options);
-            return new FileStream(path, mode, access, share, bufferSize, options);
-        }
         return OpenRelative(path, fd, name, mode, access, share, bufferSize, options);
     }
 
@@ -177,12 +175,13 @@ public static class DatabaseFiles
         private string _filePath;
         private readonly object _gate = new();
         private SafeFileHandle? _publishedHandle;
+        private string? _alias;
 
         internal DescriptorFileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize,
             FileOptions options, SafeFileHandle? directory, bool deleteOnClose, string name) : base(path, mode, access, share, bufferSize, options)
         {
             _file = SafeFileHandle;
-            _filePath = ResolveFileName(_file) ?? $"/dev/fd/{_file.DangerousGetHandle()}";
+            _filePath = ResolveFileName(_file) ?? Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "file");
             _directory = directory;
             _deleteOnClose = deleteOnClose;
             _name = name;
@@ -203,16 +202,38 @@ public static class DatabaseFiles
                             if (_directory == null) return _filePath;
                             if (_publishedHandle == null)
                             {
-                                _publishedHandle = OpenNameHandle();
-                                int fd = _publishedHandle.DangerousGetHandle().ToInt32();
-                                PublishedHandles[fd] = new(this);
+                                PublishName();
                             }
-                            return _filePath = $"/dev/fd/{_publishedHandle.DangerousGetHandle()}";
+                            return _filePath = _alias!;
                         }
                     }
                 }
                 catch (ObjectDisposedException) { } // Dispose may race the SafeHandle call.
                 return _filePath;
+            }
+        }
+
+        private void PublishName()
+        {
+            // Only the live process can interpret /dev/fd/N. Give System.IO a
+            // unique link and unlink it before releasing that descriptor.
+            var directory = Directory.CreateTempSubdirectory("bogdb-stream-");
+            var alias = Path.Combine(directory.FullName, "file");
+            SafeFileHandle? handle = null;
+            try
+            {
+                handle = OpenNameHandle();
+                File.CreateSymbolicLink(alias, $"/dev/fd/{handle.DangerousGetHandle()}");
+                PublishedHandles[alias] = new(this);
+                _publishedHandle = handle;
+                _alias = alias;
+            }
+            catch
+            {
+                File.Delete(alias);
+                handle?.Dispose();
+                directory.Delete();
+                throw;
             }
         }
 
@@ -243,9 +264,41 @@ public static class DatabaseFiles
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_directory == null, this);
-                return OpenRelative(_filePath, _directory.DangerousGetHandle().ToInt32(), GetLeafName(_file),
-                    mode, access, share, bufferSize, options, _file);
+                using var location = FindLocation();
+                return OpenRelative(_filePath, location.Fd, location.Name, mode, access, share, bufferSize, options, _file);
             }
+        }
+
+        internal FileLocation Locate()
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_directory == null, this);
+                return FindLocation();
+            }
+        }
+
+        private FileLocation FindLocation()
+        {
+            string leaf = GetLeafName(_file);
+            var directory = OpenDirectoryAt(_directory!.DangerousGetHandle().ToInt32(), ".");
+            var volume = DatabaseLockManager.FileIdentity(_file).Device;
+            var visited = new HashSet<(long, long)>();
+            try
+            {
+                while (!directory.IsInvalid)
+                {
+                    var identity = DatabaseLockManager.FileIdentity(directory);
+                    if (identity.Device != volume || visited.Contains(identity)) break;
+                    var parent = FindParent(directory, leaf, _file, volume, visited);
+                    if (parent != null) return new(parent, leaf);
+                    var ancestor = OpenDirectoryAt(directory.DangerousGetHandle().ToInt32(), "..");
+                    directory.Dispose();
+                    directory = ancestor;
+                }
+                throw new FileNotFoundException("The published database file has no accessible directory entry.", leaf);
+            }
+            finally { directory.Dispose(); }
         }
 
         protected override void Dispose(bool disposing)
@@ -255,7 +308,16 @@ public static class DatabaseFiles
             {
                 if (_publishedHandle != null)
                 {
-                    PublishedHandles.TryRemove(_publishedHandle.DangerousGetHandle().ToInt32(), out _);
+                    if (_alias != null)
+                    {
+                        try { File.Delete(_alias); }
+                        catch (DirectoryNotFoundException) { }
+                        PublishedHandles.TryRemove(_alias, out _);
+                        try { Directory.Delete(Path.GetDirectoryName(_alias)!); }
+                        catch (DirectoryNotFoundException) { }
+                        catch (IOException) { } // The link is gone even if the directory is no longer empty.
+                        _alias = null;
+                    }
                     _publishedHandle.Dispose();
                     _publishedHandle = null;
                 }
@@ -279,11 +341,79 @@ public static class DatabaseFiles
         }
     }
 
+    private sealed class FileLocation(SafeFileHandle? directory, string name, int fd = -2) : IDisposable
+    {
+        public int Fd => directory?.DangerousGetHandle().ToInt32() ?? fd; // AT_FDCWD on Darwin
+        public string Name => name;
+        public void Dispose() => directory?.Dispose();
+    }
+
+    private static FileLocation Location(string path)
+    {
+        if (PublishedHandles.TryGetValue(path, out var weak) && weak.TryGetTarget(out var stream))
+            return stream.Locate();
+        return Relative(path, out var fd, out var name) ? new(null, name, fd) : new(null, path);
+    }
+
+    private static SafeFileHandle OpenDirectoryAt(int fd, string name) =>
+        new(OpenAt(fd, name, 0x1000000 | 0x100000 | 0x100, 0), true); // O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
+
+    private static bool ContainsFile(SafeFileHandle directory, string name, SafeFileHandle file)
+    {
+        using var entry = new SafeFileHandle(OpenAt(directory.DangerousGetHandle().ToInt32(), name, 0x1000000 | 0x8000 | 0x100, 0), true);
+        return !entry.IsInvalid && DatabaseLockManager.SameFile(file, entry);
+    }
+
+    [DllImport("libc", EntryPoint = "fdopendir")]
+    private static extern nint OpenDirectoryStream(int fd);
+    [DllImport("libc", EntryPoint = "readdir")]
+    private static extern nint ReadDirectoryArm64(nint dir);
+    [DllImport("libc", EntryPoint = "readdir$INODE64")]
+    private static extern nint ReadDirectoryIntel(nint dir);
+    [DllImport("libc", EntryPoint = "closedir")]
+    private static extern int CloseDirectoryStream(nint dir);
+
+    // Darwin cannot return an absolute path longer than MAXPATHLEN. After an
+    // external cross-directory rename, find the current leaf using descriptor-
+    // relative directory reads. Stay on its volume and never follow symlinks.
+    private static SafeFileHandle? FindParent(SafeFileHandle directory, string leaf, SafeFileHandle file,
+        long volume, HashSet<(long, long)> visited)
+    {
+        var identity = DatabaseLockManager.FileIdentity(directory);
+        if (identity.Device != volume || !visited.Add(identity)) return null;
+        int fd = directory.DangerousGetHandle().ToInt32();
+        if (ContainsFile(directory, leaf, file)) return OpenDirectoryAt(fd, ".");
+        using var owned = OpenDirectoryAt(fd, ".");
+        if (owned.IsInvalid) return null;
+        var iterator = OpenDirectoryStream(owned.DangerousGetHandle().ToInt32());
+        if (iterator == 0) return null;
+        owned.SetHandleAsInvalid(); // closedir takes ownership
+        try
+        {
+            while (true)
+            {
+                var entry = RuntimeInformation.ProcessArchitecture == Architecture.X64 ?
+                    ReadDirectoryIntel(iterator) : ReadDirectoryArm64(iterator);
+                if (entry == 0) return null;
+                // Darwin 64-bit dirent offsets for d_type and the UTF-8 d_name.
+                if (Marshal.ReadByte(entry, 20) is not (0 or 4)) continue;
+                var childName = Marshal.PtrToStringUTF8(entry + 21)!;
+                if (childName is "." or "..") continue;
+                using var child = OpenDirectoryAt(fd, childName);
+                if (!child.IsInvalid && FindParent(child, leaf, file, volume, visited) is { } found)
+                    return found;
+            }
+        }
+        finally { CloseDirectoryStream(iterator); }
+    }
+
     public static bool Exists(string path) => Relative(path, out var fd, out var name) && name != "."
         ? AccessAt(fd, name, 0, 0) == 0 && AccessAt(fd, name + "/.", 0, 0) != 0 : File.Exists(path);
 
     internal static long Length(string path)
     {
+        if (PublishedHandles.TryGetValue(path, out var weak) && weak.TryGetTarget(out var stream))
+            return stream.Length;
         if (!Relative(path, out _, out _)) return new FileInfo(path).Length;
         using var file = Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         return file.Length;
@@ -301,15 +431,22 @@ public static class DatabaseFiles
 
     public static void Replace(string source, string destination)
     {
-        if (!Relative(source, out var from, out var name)) { File.Move(source, destination, true); return; }
-        if (!Relative(destination, out var to, out var target) || RenameAt(from, name, to, target) != 0)
-            throw Error(destination);
+        if (!Relative(source, out _, out _) && !Relative(destination, out _, out _) &&
+            !PublishedHandles.ContainsKey(source) && !PublishedHandles.ContainsKey(destination))
+        {
+            File.Move(source, destination, true);
+            return;
+        }
+        using var from = Location(source);
+        using var to = Location(destination);
+        if (RenameAt(from.Fd, from.Name, to.Fd, to.Name) != 0) throw Error(destination);
     }
 
     public static void Delete(string path)
     {
-        if (!Relative(path, out var fd, out var name)) { File.Delete(path); return; }
-        if (UnlinkAt(fd, name, 0) != 0 && Marshal.GetLastPInvokeError() != 2) throw Error(path);
+        if (!Relative(path, out _, out _) && !PublishedHandles.ContainsKey(path)) { File.Delete(path); return; }
+        using var location = Location(path);
+        if (UnlinkAt(location.Fd, location.Name, 0) != 0 && Marshal.GetLastPInvokeError() != 2) throw Error(path);
     }
 
     public static void WriteAllText(string path, string contents)

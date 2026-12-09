@@ -53,6 +53,20 @@ public sealed class PhysicalFilter : PhysicalOperator
         return true;
     }
 
+    private List<Projection.PhysicalProjection.PreparedRow> _rejected = new();
+
+    internal override void FinishDiscovery()
+    {
+        CompleteRejected();
+        base.FinishDiscovery();
+    }
+
+    private void CompleteRejected()
+    {
+        foreach (var row in _rejected) row.Complete();
+        _rejected.Clear();
+    }
+
     internal override Projection.PhysicalProjection.PreparedRow? ReadForDiscovery(ExecutionContext context, IReadOnlyCollection<string> required)
     {
         if (_preparedInput != null || _checkedRows != null) return base.ReadForDiscovery(context, required);
@@ -61,15 +75,25 @@ public sealed class PhysicalFilter : PhysicalOperator
         while (Children[0].ReadForDiscovery(context, dependencies) is { } row)
         {
             if (Projection.PhysicalProjection.ReadsExternalState(_predicate, context))
+            {
+                CompleteRejected();
                 context.RestoreState(row.Complete());
-            if (ExpressionExecutionHelper.EvaluatePredicate(_predicate, context)) return row;
-            row.Complete();
+            }
+            if (ExpressionExecutionHelper.EvaluatePredicate(_predicate, context))
+            {
+                if (_rejected.Count == 0) return row;
+                var preceding = _rejected;
+                _rejected = new();
+                return row.After(() => { foreach (var skipped in preceding) skipped.Complete(); });
+            }
+            if (row.HasPendingValues) _rejected.Add(row);
         }
         return null;
     }
 
     public override bool GetNextTuple(ExecutionContext context)
     {
+        CompleteRejected();
         while (_checkedRows != null && _checkedRows.TryDequeue(out var next))
         {
             context.RestoreState(next.Row.Complete());

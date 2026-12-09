@@ -96,20 +96,35 @@ public sealed class PhysicalProjection : PhysicalOperator
         LiteralExpression or VariableExpression or PropertyExpression or NodeExpression or BoundParameterExpression => false,
         BoundComparisonExpression comparison => ReadsExternalState(comparison.Left, context) || ReadsExternalState(comparison.Right, context),
         BoundBooleanExpression boolean => ReadsExternalState(boolean.Left, context) || boolean.Right != null && ReadsExternalState(boolean.Right, context),
-        BoundFunctionExpression { FunctionName: "+" or "-" or "*" or "/" or "%" or "^" } arithmetic =>
-            context.Database?.ScalarFunctionRegistry.Contains(arithmetic.FunctionName) == true ||
-            arithmetic.Arguments.Any(arg => ReadsExternalState(arg, context)),
+        BoundFunctionExpression { IsAggregate: false } function when Function.FunctionDispatcher.IsPure(function.FunctionName) =>
+            context.Database?.ScalarFunctionRegistry.Contains(function.FunctionName) == true ||
+            function.Arguments.Any(arg => ReadsExternalState(arg, context)),
         _ => true // Scalar functions and subqueries may observe state outside the row.
     };
 
     internal sealed class PreparedRow(ExecutionState preview, Func<ExecutionState>? finish, IReadOnlySet<string>? deferred = null)
     {
+        internal PreparedRow After(Action before) => new(preview, () =>
+        {
+            before();
+            return Complete();
+        }, deferred);
+
+        internal PreparedRow OnCompleted(Action<ExecutionState> record) => new(preview, () =>
+        {
+            var state = Complete();
+            record(state);
+            return state;
+        }, deferred);
+
         internal ExecutionState Preview => preview;
         internal bool HasPendingValues => finish != null;
         internal bool IsDeferred(string name) => deferred?.Contains(name) == true;
         private ExecutionState? _completed;
         internal ExecutionState Complete() => _completed ??= finish?.Invoke() ?? preview;
     }
+
+    internal string ColumnName(int slot) => _projectionItems[slot].ColumnName;
 
     private void BindRow(ExecutionContext context, object?[] values)
     {

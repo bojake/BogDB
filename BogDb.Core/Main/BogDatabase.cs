@@ -2805,6 +2805,7 @@ public class BogDatabase : IDisposable
         long graphPosition = graphStart;
         bool changedCatalog = false;
         var unidentified = new List<GraphLogRecord>();
+        var newTableWrites = new List<(uint TableId, GraphLogRecord Record)>();
         CatalogModel? upcoming = null;
         Dictionary<uint, string>? renamed = null;
 
@@ -2830,24 +2831,19 @@ public class BogDatabase : IDisposable
             if (snapshot != null)
             {
                 final = upcoming ?? ReadCatalog(snapshot);
-                AlignCheckpointTables(path, unidentified, graphPosition, commit.GraphLogCommittedOffset, catalog, final, nodeTables, relTables);
+                AlignCheckpointTables(path, unidentified, newTableWrites, graphPosition, commit.GraphLogCommittedOffset, catalog, final, nodeTables, relTables);
             }
             else if (commit.GraphLogCommittedOffset > graphPosition)
             {
                 if (renamed == null)
                 {
-                    // A schemaless table can also emit WAL ID zero. Use identity-based
-                    // routing only when the next catalog confirms a checkpoint table moved.
+                    // A later catalog identifies the table incarnations that survive.
                     renamed = new();
                     for (int j = i + 1; j < replayedWalRecords.Count; j++)
                     {
                         if (replayedWalRecords[j] is not CatalogSnapshotWALRecord nextCatalog) continue;
                         upcoming = ReadCatalog(nextCatalog);
-                        var destinations = upcoming.GetTablesForRecovery().ToDictionary(entry => entry.TableID);
-                        foreach (var entry in catalog.GetTablesForRecovery())
-                            if (entry.TableID <= uint.MaxValue && destinations.TryGetValue(entry.TableID, out var destination) &&
-                                !entry.Name.Equals(destination.Name, StringComparison.OrdinalIgnoreCase))
-                                renamed[(uint)entry.TableID] = entry.Name;
+                        renamed = GetCheckpointTableNames(path, replayedWalRecords, i, j, catalog, upcoming);
                         break;
                     }
                 }
@@ -2856,7 +2852,7 @@ public class BogDatabase : IDisposable
                     var changes = replayedWalRecords.Skip(start).Take(i - start).ToArray();
                     if (!changes.Any(change => change is CreateCatalogEntryWALRecord or DropCatalogEntryWALRecord))
                         graphPosition = ReplayDataCommit(path, graphPosition, commit.GraphLogCommittedOffset, changes,
-                            catalog, renamed, nodeTables, relTables, unidentified);
+                            catalog, upcoming, renamed, nodeTables, relTables, unidentified, newTableWrites);
                 }
             }
             for (int j = start; j <= i; j++)
@@ -2894,6 +2890,7 @@ public class BogDatabase : IDisposable
                 }
                 catalog = final;
                 unidentified.Clear();
+                newTableWrites.Clear();
                 renamed = null;
                 upcoming = null;
                 changedCatalog = true;
@@ -2904,10 +2901,65 @@ public class BogDatabase : IDisposable
         return changedCatalog || graphPosition > graphStart;
     }
 
+    private static Dictionary<uint, string> GetCheckpointTableNames(string path, IReadOnlyList<WALRecordBase> records,
+        int dataCommit, int snapshot, CatalogModel previous, CatalogModel final)
+    {
+        // A direct-write commit can increment the catalog version even without DDL.
+        // Old writers used zero both for schemaless writes and for the first table.
+        // Only infer a temporary alias for table zero if logged changes cannot
+        // explain its name or the change in catalog version.
+        int explainedChanges = 0;
+        long graphStart = ((CommitWALRecord)records[dataCommit]).GraphLogCommittedOffset;
+        var origins = final.GetTablesForRecovery().ToDictionary(e => e.Name, e => e.TableID, StringComparer.OrdinalIgnoreCase);
+        for (int i = dataCommit; i < records.Count; i++)
+        {
+            if (records[i] is CreateCatalogEntryWALRecord or DropCatalogEntryWALRecord) explainedChanges++;
+            if (records[i] is not CommitWALRecord commit) continue;
+            if (i < snapshot)
+            {
+                explainedChanges++;
+                if (commit.GraphLogCommittedOffset >= 0) graphStart = commit.GraphLogCommittedOffset;
+                continue;
+            }
+            var renames = ReadTableRenames(path, graphStart, commit.GraphLogCommittedOffset);
+            explainedChanges += renames.Count;
+            UndoTableRenames(origins, renames);
+            break;
+        }
+        var names = new Dictionary<uint, string>();
+        foreach (var (name, id) in origins)
+        {
+            var entry = previous.GetTableCatalogEntryByOID(id);
+            if (entry == null || id > uint.MaxValue) continue;
+            if (id != 0 || !entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                final.Version > previous.Version + (ulong)explainedChanges)
+                names[(uint)id] = entry.Name;
+        }
+        return names;
+    }
+
+    private static List<(string From, string To)> ReadTableRenames(string path, long start, long end)
+    {
+        var renames = new List<(string From, string To)>();
+        if (end > start)
+            GraphLogReader.ReadRange(path, start, end, record =>
+            {
+                if (record.Type == GraphLogRecordType.RenameTable) renames.Add((record.TableName, (string)record.Id));
+            });
+        return renames;
+    }
+
+    private static void UndoTableRenames(Dictionary<string, ulong> origins, List<(string From, string To)> renames)
+    {
+        for (int i = renames.Count - 1; i >= 0; i--)
+            if (origins.Remove(renames[i].To, out var id)) origins[renames[i].From] = id;
+    }
+
     // Older writers could omit rolled-back table renames from the WAL. The row WAL still
     // identifies the table by OID, even when a later rename reuses the same physical name.
     private static long ReplayDataCommit(string path, long start, long end, WALRecordBase[] changes, CatalogModel catalog,
-        Dictionary<uint, string> renamed, Dictionary<string, NodeTableData> nodes, Dictionary<string, RelTableData> rels, List<GraphLogRecord> unidentified)
+        CatalogModel upcoming, Dictionary<uint, string> renamed, Dictionary<string, NodeTableData> nodes, Dictionary<string, RelTableData> rels,
+        List<GraphLogRecord> unidentified, List<(uint TableId, GraphLogRecord Record)> newTableWrites)
     {
         var inserts = new Queue<TableInsertionWALRecord>(changes.OfType<TableInsertionWALRecord>().Where(row => row.GraphWriteLimit > 0));
         var tableIds = changes.Select(change => change switch
@@ -2919,19 +2971,43 @@ public class BogDatabase : IDisposable
             RelDeletionWALRecord delete => delete.TableId,
             _ => null
         }).OfType<uint>().Distinct().ToArray();
+        // Commit callbacks write one final graph image per updated row. Match
+        // these images in undo-registration order after the eager insert pages.
+        var updates = changes.Select(change => change switch
+        {
+            NodeUpdateWALRecord row => (GraphLogRecordType.NodeUpsert, row.TableId, row.NodeOffset),
+            NodeDeletionWALRecord row => (GraphLogRecordType.NodeDelete, row.TableId, row.NodeOffset),
+            RelUpdateWALRecord row => (GraphLogRecordType.RelReplaceAt, row.TableId, row.RelId),
+            RelDeletionWALRecord row => (GraphLogRecordType.RelDeleteAt, row.TableId, row.RelId),
+            _ => default
+        }).Where(row => row.Item1 != 0).Distinct().ToLookup(row => row.Item1)
+            .ToDictionary(group => group.Key, group => new Queue<uint>(group.Select(row => row.Item2)));
+        var newIds = upcoming.GetTablesForRecovery().Select(table => table.TableID)
+            .Except(catalog.GetTablesForRecovery().Select(table => table.TableID)).ToHashSet();
         var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         return GraphLogReader.ReadRange(path, start, end, (record, begin, finish) =>
         {
             uint? id = tableIds.Length == 1 ? tableIds[0] : null;
+            bool inserted = false;
             while (inserts.TryPeek(out var insert) && insert.GraphWriteLimit <= finish)
             {
                 inserts.Dequeue();
-                if (insert.GraphWriteLimit > begin) id = insert.TableId;
+                if (insert.GraphWriteLimit > begin)
+                {
+                    id = insert.TableId;
+                    inserted = true;
+                }
             }
             if (record.Type is GraphLogRecordType.RenameTable or GraphLogRecordType.AddProperty
                 or GraphLogRecordType.DropProperty or GraphLogRecordType.RenameProperty)
             {
                 GraphLogReader.ApplyRecord(record, nodes, rels, catalog);
+                return;
+            }
+            if (!inserted && updates.TryGetValue(record.Type, out var queue) && queue.TryDequeue(out var updatedId)) id = updatedId;
+            if (id.HasValue && newIds.Contains(id.Value))
+            {
+                newTableWrites.Add((id.Value, record));
                 return;
             }
             if (id.HasValue && renamed.TryGetValue(id.Value, out var checkpointName))
@@ -2947,28 +3023,20 @@ public class BogDatabase : IDisposable
     // Non-transactional DDL survives a rollback in memory even when rollback removes its log records.
     // Identify surviving checkpoint rows by OID. Undo the logged renames on paper to find the names
     // those rows had immediately before this transaction, then replay its graph writes in order.
-    private static void AlignCheckpointTables(string path, List<GraphLogRecord> unidentified, long start, long end, CatalogModel previous, CatalogModel final,
+    private static void AlignCheckpointTables(string path, List<GraphLogRecord> unidentified,
+        List<(uint TableId, GraphLogRecord Record)> newTableWrites, long start, long end, CatalogModel previous, CatalogModel final,
         Dictionary<string, NodeTableData> nodes, Dictionary<string, RelTableData> rels)
     {
         var oldTables = previous.GetTablesForRecovery().ToDictionary(e => e.TableID);
-        var origins = final.GetTablesForRecovery()
-            .Where(e => oldTables.ContainsKey(e.TableID)).ToDictionary(e => e.Name, e => oldTables[e.TableID], StringComparer.OrdinalIgnoreCase);
-        if (origins.Count > 0 && end > start)
-        {
-            var renames = new List<(string From, string To)>();
-            GraphLogReader.ReadRange(path, start, end, record =>
-            {
-                if (record.Type == GraphLogRecordType.RenameTable) renames.Add((record.TableName, (string)record.Id));
-            });
-            for (int i = renames.Count - 1; i >= 0; i--)
-                if (origins.Remove(renames[i].To, out var entry)) origins[renames[i].From] = entry;
-        }
+        var origins = final.GetTablesForRecovery().ToDictionary(e => e.Name, e => e.TableID, StringComparer.OrdinalIgnoreCase);
+        UndoTableRenames(origins, ReadTableRenames(path, start, end));
 
         void Rebind<T>(Dictionary<string, T> tables)
         {
             var retained = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (name, entry) in origins)
-                if (tables.TryGetValue(entry.Name, out var data)) retained[name] = data;
+            foreach (var (name, id) in origins)
+                if (oldTables.TryGetValue(id, out var entry) && tables.TryGetValue(entry.Name, out var data))
+                    retained[name] = data;
             // Older graph-only transactions may have introduced rows before a catalog snapshot.
             foreach (var (name, data) in tables)
                 if (!previous.ContainsTable(null, name)) retained.TryAdd(name, data);
@@ -2982,8 +3050,15 @@ public class BogDatabase : IDisposable
         // Older writers could commit DML under the new name before logging any catalog snapshot.
         // Replay those operations onto the original rows, including deletes with no standalone row image.
         foreach (var record in unidentified)
-            if (origins.ContainsKey(record.TableName) && !previous.ContainsTable(null, record.TableName))
+            if (origins.TryGetValue(record.TableName, out var origin) && oldTables.ContainsKey(origin) && !previous.ContainsTable(null, record.TableName))
                 GraphLogFormat.Apply(record, nodes, rels);
+
+        // A new incarnation can use the checkpoint table's name before its OID
+        // appears in the catalog WAL. Install its rows only after retiring the old one.
+        var initialNames = origins.ToDictionary(pair => pair.Value, pair => pair.Key);
+        foreach (var (id, record) in newTableWrites)
+            if (initialNames.TryGetValue(id, out var name))
+                GraphLogFormat.Apply(record with { TableName = name }, nodes, rels);
     }
 
     private static long GetMaxCommittedGraphLogOffset(IReadOnlyList<WALRecordBase> replayedWalRecords)
@@ -3507,7 +3582,7 @@ public class BogDatabase : IDisposable
     internal void BindTablePersistenceSurface(string tableName, NodeTableData table)
     {
         var entry = Catalog.GetTableCatalogEntry(null, tableName, useInternal: false);
-        var tableId = (uint)(entry?.OID ?? 0);
+        var tableId = (uint)(entry?.OID ?? uint.MaxValue);
         _columnFactory?.BeginTable(tableName);
         table.BindPersistenceSurface(tableName, GraphLog, StorageManager.GetWAL(), tableId, _columnFactory,
             (entry as Catalog.NodeTableCatalogEntry)?.GetPrimaryKeyName());
@@ -3516,7 +3591,7 @@ public class BogDatabase : IDisposable
     internal void BindTablePersistenceSurface(string tableName, RelTableData table)
     {
         var entry = Catalog.GetTableCatalogEntry(null, tableName, useInternal: false);
-        var tableId = (uint)(entry?.OID ?? 0);
+        var tableId = (uint)(entry?.OID ?? uint.MaxValue);
         _columnFactory?.BeginTable(tableName);
         table.BindPersistenceSurface(tableName, GraphLog, StorageManager.GetWAL(), tableId, _columnFactory);
     }

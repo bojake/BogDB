@@ -177,7 +177,11 @@ public sealed class PhysicalCallSubquery : PhysicalOperator
     private ExecutionState? ReadOuterInput(ExecutionContext context, bool discovering, out Projection.PhysicalProjection.PreparedRow? row)
     {
         row = null;
-        if (_outerExhausted) return null;
+        if (_outerExhausted)
+        {
+            if (!discovering) _outerChild.FinishDiscovery();
+            return null;
+        }
         if (_lastOuterInput != null) context.RestoreState(_lastOuterInput);
         if (discovering)
         {

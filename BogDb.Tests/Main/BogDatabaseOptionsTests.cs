@@ -937,6 +937,140 @@ public sealed class BogDatabaseOptionsTests
     }
 
     [Fact]
+    public async Task SchemalessWriteDoesNotFollowCatalogTableZero()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            using (var db = BogDatabase.Open(live))
+            using (var conn = new BogConnection(db))
+            {
+                Assert.True(conn.Query("CREATE NODE TABLE P(id STRING, PRIMARY KEY(id))").IsSuccess);
+                Assert.True(conn.Query("CREATE (:P {id:'one'})").IsSuccess);
+            }
+            using var child = StartProcessHost("exit-after-schemaless-write", live, "graph-data.bin.tmp", "ALTER TABLE P RENAME TO Done");
+            await WaitForExitAsync(child, 15000);
+            Assert.True(child.ExitCode == 0, await child.StandardError.ReadToEndAsync());
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 77);
+            Directory.Delete(Path.Combine(archive, "graph-data.bin.tmp"));
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                Assert.Equal("one", Assert.Single(db.EnumerateNodeRows("Done")).Key);
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("roundtrip")]
+    [InlineData("swap")]
+    [InlineData("recreate")]
+    [InlineData("legacy-zero")]
+    public void LegacyDataCommitsRecoverByTableIncarnation(string history)
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        var live = Path.Combine(root, "live");
+        var archive = Path.Combine(root, "archive");
+        try
+        {
+            using (var db = BogDatabase.Open(live))
+            using (var conn = new BogConnection(db))
+                foreach (var (name, key) in new[] { ("P", 11), ("Q", 21) })
+                {
+                    Assert.True(conn.Query($"CREATE NODE TABLE {name}(id INT64, v INT64, PRIMARY KEY(id))").IsSuccess);
+                    Assert.True(conn.Query($"CREATE (:{name} {{id:{key},v:{key}}})").IsSuccess);
+                }
+            using (var db = BogDatabase.Open(live, new BogDatabaseOptions().WithReadOnly()))
+            using (var wal = new WAL(live, false, false))
+            using (var graph = new GraphLogWriter(live, wal, false))
+            {
+                var tx = BogDb.Core.Transaction.Transaction.DUMMY_TRANSACTION;
+                uint Id(string name) => (uint)db.Catalog.GetTableCatalogEntry(tx, name)!.TableID;
+                void Insert(string name, long key)
+                {
+                    wal.LogTableInsertion(Id(name), 0, ["id", "v"], [[key, key]]);
+                    graph.AppendNode(name, key, new() { ["id"] = key, ["v"] = key });
+                }
+                void Commit() => wal.LogAndFlushCommit(tx, (long)graph.GetFileSize());
+                wal.LogBeginTransaction();
+                if (history == "legacy-zero")
+                {
+                    // Pre-fix direct API writers recorded a schemaless table as OID zero.
+                    wal.LogTableInsertion(0, 0, ["id", "v"], [[33L, 33L]]);
+                    graph.AppendNode("Loose", 33L, new() { ["id"] = 33L, ["v"] = 33L });
+                    Commit();
+                    db.Catalog.IncrementVersion();
+                }
+                else if (history == "recreate")
+                {
+                    var replacement = db.Catalog.GetTableCatalogEntry(tx, "P")!.Copy();
+                    db.Catalog.DropTableEntry(tx, "P");
+                    db.Catalog.CreateTableEntry(tx, replacement);
+                    Insert("P", 22);
+                    Commit();
+                }
+                else
+                {
+                    db.Catalog.RenameTableEntry(tx, "P", "Mid");
+                    if (history == "roundtrip")
+                    {
+                        Insert("Mid", 12);
+                        Commit();
+                        db.Catalog.RenameTableEntry(tx, "Mid", "P");
+                    }
+                    else
+                    {
+                        db.Catalog.RenameTableEntry(tx, "Q", "P");
+                        db.Catalog.RenameTableEntry(tx, "Mid", "Q");
+                        wal.LogNodeUpdate(Id("P"), 1, 0, 77L);
+                        wal.LogNodeUpdate(Id("Q"), 1, 0, 88L);
+                        graph.AppendNode("P", 21L, new() { ["id"] = 21L, ["v"] = 77L });
+                        graph.AppendNode("Q", 11L, new() { ["id"] = 11L, ["v"] = 88L });
+                        Commit();
+                    }
+                }
+                wal.LogBeginTransaction();
+                if (history == "legacy-zero")
+                {
+                    db.Catalog.RenameTableEntry(tx, "P", "Done");
+                    graph.AppendSchemaChange(GraphLogRecordType.RenameTable, "P", "Done");
+                }
+                else
+                {
+                    var other = new NodeTableCatalogEntry("Other", 0);
+                    var oid = db.Catalog.CreateTableEntry(tx, other);
+                    wal.LogCreateTableRecord((uint)oid, other);
+                }
+                wal.LogCatalogSnapshot(db.Catalog.SerializeToBytes());
+                Commit();
+            }
+            Directory.Move(live, archive);
+            SeedRecoveryDatabase(live, 99);
+            foreach (bool readOnly in new[] { true, false, true })
+            {
+                using var db = BogDatabase.Open(archive, new BogDatabaseOptions().WithReadOnly(readOnly).WithReadCommittedRecoveryState());
+                using var conn = new BogConnection(db);
+                (long, long)[] Rows(string name) => conn.Query($"MATCH (p:{name}) RETURN p.id,p.v ORDER BY p.id")
+                    .Select(r => (r.GetInt64(0), r.GetInt64(1))).ToArray();
+                (long, long)[] expected = history switch
+                {
+                    "roundtrip" => [(11, 11), (12, 12)],
+                    "swap" => [(21, 77)],
+                    "legacy-zero" => [(11, 11)],
+                    _ => [(22, 22)]
+                };
+                Assert.Equal(expected, Rows(history == "legacy-zero" ? "Done" : "P"));
+                Assert.Equal(history == "swap" ? (11L, 88L) : (21L, 21L), Assert.Single(Rows("Q")));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task RecoveredTableLookupsUseCatalogCasingRules()
     {
         var root = Directory.CreateTempSubdirectory().FullName;
@@ -1393,6 +1527,63 @@ public sealed class BogDatabaseOptionsTests
                 using (DatabaseFiles.Open(published, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite)) { }
                 Assert.Equal("replacement", DatabaseFiles.ReadAllText(path));
                 Assert.Equal("", DatabaseFiles.ReadAllText(path + "2"));
+            }
+            return Task.CompletedTask;
+        });
+
+    [Theory]
+    [InlineData("ExFAT", "expire")]
+    [InlineData("ExFAT", "move")]
+    [InlineData("ExFAT", "mutate")]
+    [InlineData("MS-DOS FAT32", "expire")]
+    [InlineData("MS-DOS FAT32", "move")]
+    [InlineData("MS-DOS FAT32", "mutate")]
+    public Task PublishedStreamNamesIdentifyLongFiles(string fileSystem, string operation) =>
+        WithMountedVolume(fileSystem, mount =>
+        {
+            using var db = BogDatabase.Open(Path.Combine(mount, "data"));
+            var folder = Path.Combine(db.StoragePath, Path.Combine(Enumerable.Repeat(new string('d', 190), 5).ToArray()));
+            string path = Path.Combine(folder, "one", new string('a', 53));
+            string other = Path.Combine(folder, "two", new string('b', 53));
+            DatabaseFiles.CreateDirectory(Path.GetDirectoryName(path)!);
+            DatabaseFiles.CreateDirectory(Path.GetDirectoryName(other)!);
+            DatabaseFiles.WriteAllText(path, "original");
+            DatabaseFiles.WriteAllText(other, "unrelated");
+            FileStream Open(string name) => DatabaseFiles.Open(name, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            if (operation == "expire")
+            {
+                string saved;
+                using (var first = Open(path)) saved = first.Name;
+                using var next = Open(other);
+                Assert.NotEqual(saved, next.Name);
+                Assert.ThrowsAny<IOException>(() => File.ReadAllText(saved));
+                Assert.ThrowsAny<IOException>(() => DatabaseFiles.WriteAllText(saved, "overwritten"));
+                Assert.Equal("unrelated", DatabaseFiles.ReadAllText(other));
+                Assert.Equal("original", DatabaseFiles.ReadAllText(path));
+            }
+            else if (operation == "move")
+            {
+                using var stream = Open(path);
+                string saved = stream.Name;
+                DatabaseFiles.Replace(path, other);
+                DatabaseFiles.WriteAllText(path, "replacement");
+                Assert.Equal("original", File.ReadAllText(saved));
+                Assert.Equal("original", DatabaseFiles.ReadAllText(stream.Name));
+                Assert.Equal(8, DatabaseFiles.Length(saved));
+                using (DatabaseFiles.Open(saved, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite)) { }
+                Assert.Equal("", DatabaseFiles.ReadAllText(other));
+                Assert.Equal("replacement", DatabaseFiles.ReadAllText(path));
+            }
+            else
+            {
+                using var stream = Open(path);
+                using var destination = Open(other);
+                string saved = stream.Name;
+                DatabaseFiles.Replace(saved, destination.Name);
+                Assert.False(DatabaseFiles.Exists(path));
+                Assert.Equal("original", DatabaseFiles.ReadAllText(other));
+                DatabaseFiles.Delete(saved);
+                Assert.False(DatabaseFiles.Exists(other));
             }
             return Task.CompletedTask;
         });

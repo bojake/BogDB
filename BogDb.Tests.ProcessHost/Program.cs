@@ -11,11 +11,14 @@ try
 {
     switch (args[0])
     {
+        case "exit-after-schemaless-write":
         case "exit-after-alter":
         {
             var db = BogDatabase.Open(args[1]);
             var conn = new BogConnection(db);
             Directory.CreateDirectory(Path.Combine(args[1], args[2]));
+            if (args[0] == "exit-after-schemaless-write")
+                conn.UpsertNodeById("Loose", "extra", new() { ["id"] = "extra" });
             foreach (var query in args.Skip(3))
             {
                 var result = conn.Query(query);

@@ -69,6 +69,51 @@ public sealed class PhysicalDistinct : PhysicalOperator
         return true;
     }
 
+    // Known columns form a lower bound on the full distinct key. Narrow the
+    // shared key if an input row defers a column that earlier rows supplied.
+    private int[]? _knownSlots;
+    private readonly HashSet<DistinctKey> _knownKeys = new(DistinctKeyComparer.Instance);
+    private readonly LinkedList<(DistinctKey Preview, Projection.PhysicalProjection.PreparedRow Row)> _pending = new();
+
+    internal override Projection.PhysicalProjection.PreparedRow? ReadForDiscovery(ExecutionContext context, IReadOnlyCollection<string> required)
+    {
+        if (_preparedRows != null || _preparedInputs != null || Children[0] is not Projection.PhysicalProjection projection)
+            return base.ReadForDiscovery(context, required);
+
+        while (projection.ReadForDiscovery(context, required) is { } row)
+        {
+            var key = DistinctKey.FromContext(context, WildcardSlots);
+            if (_knownSlots == null || _knownSlots.Any(i => row.IsDeferred(projection.ColumnName(i))))
+            {
+                _knownSlots = (_knownSlots ?? Enumerable.Range(0, key.Values.Length).ToArray())
+                    .Where(i => !row.IsDeferred(projection.ColumnName(i))).ToArray();
+                _knownKeys.Clear();
+                foreach (var prior in _seen) _knownKeys.Add(prior.Select(_knownSlots));
+                foreach (var prior in _pending) _knownKeys.Add(prior.Preview.Select(_knownSlots));
+            }
+
+            if (_knownKeys.Add(key.Select(_knownSlots)))
+            {
+                var node = _pending.AddLast((key, row));
+                var prepared = row.OnCompleted(state =>
+                {
+                    context.RestoreState(state);
+                    _seen.Add(DistinctKey.FromContext(context, WildcardSlots));
+                    _pending.Remove(node);
+                });
+                node.Value = (key, prepared);
+                return prepared;
+            }
+
+            // A partial tie needs the complete keys. Resolve earlier rows first
+            // so volatile columns such as nextval retain their execution order.
+            while (_pending.First is { } first) first.Value.Row.Complete();
+            context.RestoreState(row.Complete());
+            if (_seen.Add(DistinctKey.FromContext(context, WildcardSlots))) return new(context.CaptureState(), null);
+        }
+        return null;
+    }
+
     public override bool GetNextTuple(ExecutionContext context) =>
         _preparedRows?.ReadNext(context) ?? ReadDistinct(context);
 
@@ -77,6 +122,7 @@ public sealed class PhysicalDistinct : PhysicalOperator
         while (ReadInput(context))
         {
             var key = DistinctKey.FromContext(context, WildcardSlots);
+            if (_knownSlots != null) _knownKeys.Add(key.Select(_knownSlots));
             if (_seen.Add(key))
                 return true; // first occurrence — emit
             // duplicate — skip and pull next
@@ -111,6 +157,8 @@ public sealed class PhysicalDistinct : PhysicalOperator
             Names = names;
             Values = values;
         }
+
+        public DistinctKey Select(int[] slots) => new(Kind, [], Array.ConvertAll(slots, i => Values[i]));
 
         public static DistinctKey FromContext(ExecutionContext context, int[] wildcardSlots)
         {

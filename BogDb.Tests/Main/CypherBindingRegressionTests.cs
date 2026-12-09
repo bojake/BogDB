@@ -916,6 +916,45 @@ public sealed class CypherBindingRegressionTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OuterRejectedRowsAdvanceSequencesInConsumptionOrder(bool limited)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run($"CREATE SEQUENCE q START 1 MAXVALUE {(limited ? 1 : 4)}");
+        var result = Run("UNWIND [1,2,3,4] AS k WITH k,nextval('q') AS issued WHERE k<>3 " +
+            "CALL { WITH k AS arg WHERE arg=4 CALL one() YIELD * RETURN * UNION ALL RETURN 42 AS x,99 AS filler } " +
+            (limited ? "WITH * LIMIT 1 " : "") + "RETURN v,k,issued");
+        Assert.Equal(limited ? new long[] { 1 } : [1, 2, 4, 4], result.Select(r => r.GetInt64(2)));
+    }
+
+    [Theory]
+    [InlineData("WITH abs(k) AS k,nextval('q') AS issued")]
+    [InlineData("WITH k,nextval('q') AS issued WHERE lower('Y')='y'")]
+    [InlineData("WITH k,nextval('q') AS issued WHERE abs(k)>0")]
+    [InlineData("WITH k,nextval('q') AS issued WITH DISTINCT k,issued")]
+    public void OuterWildcardDiscoveryUsesKnownProjectionKeys(string projection)
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run("CREATE SEQUENCE q START 1 MAXVALUE 1");
+        var rows = Run($"UNWIND [1,2,3] AS k {projection} CALL {{ WITH k AS arg WHERE arg=3 " +
+            "CALL one() YIELD * RETURN * UNION ALL RETURN 42 AS x,99 AS filler } WITH * LIMIT 1 RETURN *");
+        Assert.Equal(new[] { "k", "issued", "arg", "v" }, rows.ColumnNames);
+        Assert.Equal(1L, Assert.Single(rows).GetInt64(1));
+        Assert.Equal(1L, Assert.Single(Run("RETURN currval('q')")).GetInt64(0));
+    }
+
+    [Fact]
+    public void OuterDistinctResolvesTiedDeferredKeysInOrder()
+    {
+        _db.FunctionRegistry.Register(new FunctionRows("one", _ => new() { ["v"] = 1L }));
+        Run("CREATE SEQUENCE q START 1");
+        var rows = Run("UNWIND [1,2,2,3] AS k WITH k,nextval('q') AS issued WITH DISTINCT k,issued " +
+            "CALL { WITH k AS arg WHERE arg=3 CALL one() YIELD * RETURN * UNION ALL RETURN 42 AS x,99 AS filler } RETURN v,k,issued");
+        Assert.Equal(new long[] { 1, 2, 3, 4, 4 }, rows.Select(row => row.GetInt64(2)));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void BoundedWildcardFiltersObserveSequenceAfterProjection(bool limit)

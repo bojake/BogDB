@@ -57,6 +57,13 @@ namespace BogDb.Core.Storage
             FStat(left.DangerousGetHandle(), out var a) == 0 &&
             FStat(right.DangerousGetHandle(), out var b) == 0 && a.SameFile(b);
 
+        internal static (long Device, long Inode) FileIdentity(SafeFileHandle file)
+        {
+            if (FStat(file.DangerousGetHandle(), out var status) != 0)
+                throw new IOException("Cannot identify the open database file.");
+            return (status.Device, status.Inode);
+        }
+
         // POSIX renameat resolves both names relative to this open directory,
         // even if another process renames or replaces its original pathname.
         private sealed class DirectoryStream : SafeHandleZeroOrMinusOneIsInvalid
